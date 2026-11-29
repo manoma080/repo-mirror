@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,53 +12,65 @@ SCRIPT = ROOT / 'repo_mirror' / 'forgejo_schedule.py'
 
 
 class ScheduleTest(unittest.TestCase):
-    def test_streams_only_sanitized_progress_while_worker_is_running(self):
+    def test_prints_each_repository_as_one_block_after_it_finishes(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             secret = tmp / 'secret'; secret.write_text('x' * 32); secret.chmod(0o600)
             journals = tmp / 'journals'; journals.mkdir(mode=0o700)
-            manifest = tmp / 'sources'; manifest.write_text(json.dumps(['https://localhost/a/b']))
+            manifest = tmp / 'sources'
+            manifest.write_text(json.dumps(['https://localhost/a/b', 'https://localhost/a/c']))
             worker = tmp / 'worker'
-            worker.write_text('''#!/bin/sh
-printf 'step git source-snapshot elapsed=0.100s\n' >&2
-printf '===== Release 1/2: v1.2.3 =====\n' >&2
-printf 'release 1/2 started tag=v1.2.3\n' >&2
-printf 'asset 1/2 started asset_name=build.tar.gz\n' >&2
-printf 'asset 2/2 started asset_name=SECRET_ASSET\n' >&2
-printf 'release 2/2 started tag=https://private.example/signed\n' >&2
-printf 'step git snapshot-push elapsed=0.200s SECRET_SUFFIX\n' >&2
-printf 'SECRET_RAW https://private.example/signed\n' >&2
-printf 'assets uploaded=1 updated=0 skipped=1 retried=0 upload_failed=0\n' >&2
-for n in 1 2 3 4 5; do
-  if [ -e "$ACK" ]; then exit 0; fi
-  sleep 0.2
+            worker.write_text("""#!/bin/sh
+which=
+for arg in "$@"; do
+  case "$arg" in
+    https://localhost/a/b) which=b;;
+    https://localhost/a/c) which=c;;
+  esac
 done
-exit 1
-''')
+printf 'step git source-snapshot elapsed=0.100s\\n' >&2
+printf '===== Release 1/2: v1.2.3 =====\\n' >&2
+printf 'release 1/2 started tag=v1.2.3\\n' >&2
+printf 'asset 1/2 started asset_name=SECRET_ASSET\\n' >&2
+printf 'SECRET_RAW https://private.example/signed\\n' >&2
+if [ "$which" = b ]; then sleep 0.6; fi
+printf 'assets uploaded=1 updated=0 skipped=1 retried=0 upload_failed=0\\n' >&2
+exit 0
+""")
             worker.chmod(0o700)
             cmd = [sys.executable, str(SCRIPT), 'run', '--manifest', str(manifest), '--token-file', 'unused',
                    '--timestamp-secret-file', str(secret), '--journal-dir', str(journals), '--owner', 'alice',
-                   '--lock', str(tmp / 'lock'), '--sync-python', str(worker)]
-            ack = tmp / 'ack'
-            with subprocess.Popen(cmd, env={**os.environ, 'ACK': str(ack)}, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True) as child:
-                log = []
-                assert child.stdout is not None
-                for line in child.stdout:
-                    log.append(line)
-                    if 'step git source-snapshot elapsed=0.100s' in line:
-                        ack.touch()
-                self.assertEqual(child.wait(timeout=5), 0, ''.join(log))
-            output = ''.join(log)
-            self.assertIn('===== Repository 1/1: a/b =====', output)
-            self.assertIn('repository 1/1 started', output)
-            self.assertIn('===== Release 1/2: v1.2.3 =====', output)
-            self.assertIn('repository 1/1 release 1/2 started tag=v1.2.3', output)
-            self.assertIn('repository 1/1 asset 1/2 started asset_name=build.tar.gz', output)
-            self.assertIn('repository 1/1 asset 2/2 started asset_name=[redacted]', output)
-            self.assertIn('assets uploaded=1 updated=0 skipped=1 retried=0 upload_failed=0', output)
-            self.assertIn('repository 1/1 completed', output)
+                   '--lock', str(tmp / 'lock'), '--sync-python', str(worker), '--jobs', '2']
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = result.stdout
+            # Both helpers run at once and b writes its lines first but finishes
+            # last, so forwarding progress live would have split b's block around c's.
+            blocks = {}
+            current = None
+            for line in output.splitlines():
+                header = re.match(r'^===== Repository ([0-9]+)/2: ', line)
+                if header:
+                    current = int(header.group(1))
+                    blocks[current] = []
+                    continue
+                if current is not None:
+                    blocks[current].append(line)
+            self.assertEqual(set(blocks), {1, 2})
+            for index, body in blocks.items():
+                other = f'repository {3 - index}/2 '
+                self.assertEqual([line for line in body if line.startswith(other)], [])
+                self.assertIn(f'repository {index}/2 started', body)
+                self.assertIn(f'repository {index}/2 step git source-snapshot elapsed=0.100s', body)
+                self.assertIn(f'repository {index}/2 asset 1/2 started asset_name=[redacted]', body)
+                self.assertIn(
+                    f'repository {index}/2 assets uploaded=1 updated=0 skipped=1 retried=0 upload_failed=0', body)
+                # The block only exists once the helper has exited: the completion
+                # lines are printed after it, not inside it.
+                self.assertNotIn(f'repository {index}/2 completed', body)
+                self.assertIn(f'repository {index}/2 ===== Release 1/2: v1.2.3 =====', body)
             self.assertIn('===== Summary =====', output)
+            self.assertIn('2 succeeded, 0 failed', output)
             self.assertNotIn('SECRET', output)
             self.assertNotIn('private.example', output)
 

@@ -31,6 +31,24 @@ from repo_mirror.logging_utils import error_detail, safe_label
 from repo_mirror.migrations_store import FileMigrations, MigrationsStore
 
 SOURCE = re.compile(r'https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}')
+
+
+class _ActiveRepository:
+    """State of one running helper, including the block it has yet to print."""
+
+    __slots__ = ('index', 'diagnostics', 'deadline', 'kill_deadline', 'host', 'progress', 'launch', 'label')
+
+    def __init__(self, index, diagnostics, deadline, host, progress, launch, label):
+        self.index = index
+        self.diagnostics = diagnostics
+        self.deadline = deadline
+        self.kill_deadline = None
+        self.host = host
+        self.progress = progress
+        self.launch = launch
+        self.label = label
+
+
 MIGRATION_REASONS = frozenset({
     'invalid relocation report',
     'source relocation is not verified',
@@ -489,6 +507,22 @@ def main(argv=None):
                 queue = deque(enumerate((entry['url'] for entry in entries), 1))
                 admission = HostAdmission(host_limits)
                 active = {}
+
+                def flush_repository(repository):
+                    """Print one helper's buffered progress as one contiguous block.
+
+                    Every helper writes to its own stderr file. Printing each event as
+                    it arrives interleaved concurrent repositories, so a repository's
+                    lines were scattered across the batch log; the GitHub runner
+                    already buffers per-thread output and prints it after the
+                    repository finishes. Print the whole block on completion instead.
+                    """
+                    size = len(entries)
+                    print(f'\n===== Repository {repository.index}/{size}: {repository.label} =====', flush=True)
+                    print(f'repository {repository.index}/{size} started', flush=True)
+                    for event in repository.progress.drain(repository.diagnostics, finished=True):
+                        print(f'repository {repository.index}/{size} {event}', flush=True)
+
                 interrupted = False
                 def terminate(signum, frame):
                     nonlocal interrupted
@@ -552,15 +586,17 @@ def main(argv=None):
                                 print(f'Repository {index}: FAILED: unable to start helper; check executable and permissions', flush=True)
                             else:
                                 launch = time.monotonic()
-                                active[process] = [index, diagnostics, launch + args.repository_timeout, None, host, ProgressReader(), launch]
                                 label = '/'.join(safe_label(part) for part in urlsplit(source).path.strip('/').split('/'))
-                                print(f'\n===== Repository {index}/{len(entries)}: {label} =====', flush=True)
-                                print(f'repository {index}/{len(entries)} started', flush=True)
-                        for process, (index, diagnostics, deadline, kill_deadline, host, progress, launch) in list(active.items()):
+                                active[process] = _ActiveRepository(
+                                    index, diagnostics, launch + args.repository_timeout, host,
+                                    ProgressReader(), launch, label,
+                                )
+                        for process, repository in list(active.items()):
+                            index, diagnostics = repository.index, repository.diagnostics
+                            deadline, kill_deadline = repository.deadline, repository.kill_deadline
+                            host, launch = repository.host, repository.launch
                             status = process.poll()
                             now = time.monotonic()
-                            for event in progress.drain(diagnostics):
-                                print(f'repository {index}/{len(entries)} {event}', flush=True)
                             if kill_deadline is not None:
                                 if now < kill_deadline:
                                     continue
@@ -569,6 +605,7 @@ def main(argv=None):
                                 except ProcessLookupError:
                                     pass
                                 process.wait()
+                                flush_repository(repository)
                                 diagnostics.close()
                                 del active[process]
                                 admission.release(host)
@@ -580,7 +617,7 @@ def main(argv=None):
                                     os.killpg(process.pid, signal.SIGTERM)
                                 except ProcessLookupError:
                                     pass
-                                active[process][3] = now + 2
+                                repository.kill_deadline = now + 2
                                 continue
                             if status is None:
                                 continue
@@ -589,8 +626,7 @@ def main(argv=None):
                                 os.killpg(process.pid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-                            for event in progress.drain(diagnostics, finished=True):
-                                print(f'repository {index}/{len(entries)} {event}', flush=True)
+                            flush_repository(repository)
                             reason = 'helper or sync process failed; check helper configuration and credentials'
                             relocation = None
                             invalid_report = False
@@ -641,7 +677,7 @@ def main(argv=None):
                         except ProcessLookupError:
                             pass
                     deadline = time.monotonic() + 2
-                    for process, (_, diagnostics, _, _, _, _, _) in active.items():
+                    for process, repository in active.items():
                         try:
                             process.wait(timeout=max(0, deadline - time.monotonic()))
                         except subprocess.TimeoutExpired:
@@ -653,7 +689,7 @@ def main(argv=None):
                             except ProcessLookupError:
                                 pass
                             process.wait()
-                            diagnostics.close()
+                            repository.diagnostics.close()
                     for sig, handler in previous_handlers.items():
                         signal.signal(sig, handler)
                 if interrupted:
