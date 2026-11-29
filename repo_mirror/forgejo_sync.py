@@ -14,7 +14,8 @@ import urllib.error
 import http.client
 import hashlib
 
-from repo_mirror.forgejo_git import APIError, ForgejoDestination, LocalForgejoAPI, sync_refs, snapshot_refs
+from repo_mirror.forgejo_git import (APIError, ForgejoDestination, LocalForgejoAPI, sync_refs, snapshot_refs,
+                                     delete_destination_refs)
 from repo_mirror.forgejo_releases import SyncConflict
 from repo_mirror.forgejo_destination_adapter import ForgejoDestinationAdapter
 from repo_mirror.forgejo_source_adapter import ForgejoSourceAdapter
@@ -452,6 +453,25 @@ def parse_asset_max_bytes(value):
     return limit
 
 
+def release_owned_tags(destination_releases, extra_refs):
+    """Return destination-only tag refs that belong to a draft destination release.
+
+    Forgejo creates a lightweight tag at the release's target commit whenever a
+    published release is created or updated. A release that the source later sets
+    back to draft therefore keeps a Git tag the source never had; that tag is
+    release bookkeeping rather than content drift. Every other destination-only
+    ref stays a real mismatch.
+    """
+    drafts = set()
+    for item in destination_releases:
+        if not isinstance(item, dict) or item.get('draft') is not True:
+            continue
+        tag = item.get('tag_name')
+        if isinstance(tag, str) and tag:
+            drafts.add('refs/tags/' + tag)
+    return sorted(ref for ref in extra_refs if ref in drafts)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, help='JSON array of permitted GitHub mirror URLs')
@@ -832,11 +852,24 @@ def _sync_requested(args, requested, dest, token, local_token, secret, journal_d
                 else:
                     os.environ['MIRROR_TIMESTAMP_SECRET'] = previous_secret
             guard()
-            after = snapshot_refs(dest, name, git_source, source_token=source_token, expected=expected, **recovery_options)
+            after = snapshot_refs(dest, name, git_source, source_token=source_token, expected=expected,
+                                  verify_refs=False, **recovery_options)
             guard()
+            extra_refs = sorted(set(after[2]) - set(after[1]))
+            pruned = []
+            if extra_refs:
+                pruned = release_owned_tags(adapter.pages(adapter.target + '/releases'), extra_refs)
+                if len(pruned) != len(extra_refs):
+                    raise RuntimeError('Forgejo ref readback did not match source snapshot')
+                delete_destination_refs(dest, name, pruned)
+                guard()
+                print(f'pruned {len(pruned)} destination-only release tag(s)', file=sys.stderr, flush=True)
+                after = snapshot_refs(dest, name, git_source, source_token=source_token, expected=expected,
+                                      **recovery_options)
+                guard()
             if after[0] != before[0] or after[1] != before[1]:
                 raise RuntimeError('source refs changed during sync')
-            if after[2] != before[2]:
+            if after[2] != {ref: oid for ref, oid in before[2].items() if ref not in pruned}:
                 raise RuntimeError('Forgejo refs changed during sync')
             if initializing:
                 dest.complete_initialization(name, recovery_identity, expected=expected)
