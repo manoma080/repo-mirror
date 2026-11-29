@@ -466,7 +466,8 @@ def sync_refs(destination, name, source, *, source_token=None, expected=None, re
 
 
 
-def snapshot_refs(destination, name, source, *, source_token, expected=None, recovery_identity=None, anonymous_github=False):
+def snapshot_refs(destination, name, source, *, source_token, expected=None, recovery_identity=None,
+                  anonymous_github=False, verify_refs=True):
     provenance = recovery_identity if recovery_identity is not None else source
     owner, repo = _source(source)
     name = _name(name)
@@ -548,6 +549,65 @@ def snapshot_refs(destination, name, source, *, source_token, expected=None, rec
         destination._verify(info, name, _source_marker(provenance), actions=True, private=_pinned_privacy(expected))
         if source_head is not None and info.get('default_branch') != source_head[0][len('refs/heads/'):]:
             raise RuntimeError('Forgejo default branch readback did not match')
-        if destination_refs != source_refs:
+        if verify_refs and destination_refs != source_refs:
             raise RuntimeError('Forgejo ref readback did not match source snapshot')
         return source_head, source_refs, destination_refs
+
+
+def delete_destination_refs(destination, name, refs):
+    """Delete destination-only Git refs from a pin-checked mirror.
+
+    Forgejo creates a lightweight tag whenever a published release is created or
+    updated, at the release's target commit rather than at the commit named by the
+    tag. Setting such a release back to draft leaves that tag behind, so a run can
+    end with a tag its source never had. Match detection stays with the caller; this
+    helper only performs the deletion it was asked for.
+    """
+    name = _name(name)
+    _name(destination.owner)
+    origin = urlsplit(destination.api.base_url)
+    if (
+        origin.scheme != 'http'
+        or origin.hostname not in ('localhost', '127.0.0.1', '::1')
+        or origin.username
+        or origin.password
+        or origin.path not in ('', '/')
+        or origin.query
+        or origin.fragment
+    ):
+        raise ValueError('invalid Forgejo Git origin')
+    if not isinstance(refs, (list, tuple)) or not refs:
+        raise ValueError('invalid Git ref deletion')
+    for ref in refs:
+        if (not isinstance(ref, str)
+                or not ref.startswith(('refs/heads/', 'refs/tags/'))
+                or not ref.rsplit('/', 1)[-1]
+                or any(c in ref for c in (':', ' ', '\t', '\r', '\n'))):
+            raise ValueError('invalid Git ref deletion')
+    remote = f"{destination.api.base_url.rstrip('/')}/{destination.owner}/{name}.git"
+    with tempfile.TemporaryDirectory(prefix='repo-mirror-forgejo-') as tmp:
+        askpass = Path(tmp) / 'askpass'
+        askpass.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" "$MIRROR_USER";; *) printf "%s\\n" "$MIRROR_TOKEN";; esac\n')
+        askpass.chmod(0o700)
+        env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+            'HOME': tmp,
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': os.devnull,
+            'GIT_TERMINAL_PROMPT': '0',
+            'GIT_ASKPASS': str(askpass),
+            'LC_ALL': 'C',
+            'MIRROR_USER': 'oauth2',
+            'MIRROR_TOKEN': destination.api.token(),
+        }
+        command = ['git', '-c', 'core.hooksPath=' + os.devnull, '-c', 'credential.helper=',
+                   '-c', 'http.followRedirects=false', '-c', 'protocol.file.allow=never']
+        store = str(Path(tmp) / 'empty.git')
+        if subprocess.run([*command, 'init', '--bare', store], env=env,
+                          capture_output=True, check=False).returncode:
+            raise RuntimeError('Git operation failed; details suppressed to protect credentials')
+        result = subprocess.run([*command, '-C', store, 'push', '--', remote,
+                                 *(':' + ref for ref in refs)],
+                                env=env, capture_output=True, check=False)
+        if result.returncode:
+            raise RuntimeError('Git operation failed; details suppressed to protect credentials')
