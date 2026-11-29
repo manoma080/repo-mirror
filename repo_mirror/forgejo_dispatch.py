@@ -92,7 +92,10 @@ def _url_key(route):
 def _validated(document, owner, port):
     if is_legacy_config(document):
         raise DispatchError(LEGACY_CONFIG_ERROR)
-    if set(document) - {'groups', CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY} != {'destinations', 'repositories'}:
+    from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY, WipeThresholds
+    WipeThresholds.from_config(document.get(WIPE_DETECTION_KEY))
+    if set(document) - {'groups', CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
+                        WIPE_DETECTION_KEY} != {'destinations', 'repositories'}:
         raise DispatchError('invalid named manifest')
     if GRAPHQL_CONFIG_KEY in document and type(document[GRAPHQL_CONFIG_KEY]) is not bool:
         raise DispatchError('graphql must be a boolean')

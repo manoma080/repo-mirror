@@ -33,6 +33,7 @@ def synchronize_snapshots(
     dest_default,
     archive_factory,
     switch_default,
+    wipe_thresholds=None,
 ):
     """Safely compare, archive when necessary, and reconcile two Git snapshots."""
     with timed("step git source-snapshot"):
@@ -56,7 +57,8 @@ def synchronize_snapshots(
                 source_run(["-C", store, "update-ref", ref, oid])
             with timed("step git wipe-detection"):
                 result = detect_wipe(
-                    lambda args: source_run(["-C", store, *args]), observed[old_ref], desired[new_ref], desired
+                    lambda args: source_run(["-C", store, *args]), observed[old_ref], desired[new_ref], desired,
+                    thresholds=wipe_thresholds,
                 )
             if result.is_wipe:
                 with timed("step git wipe-archive"):
@@ -232,4 +234,5 @@ def mirror_git(source_url, destination_url, token, after_push=None, *, safety=No
             safety["dest_default"],
             safety["archive_factory"],
             safety["switch_default"],
+            safety.get("wipe_thresholds"),
         )

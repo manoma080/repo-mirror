@@ -22,6 +22,7 @@ from repo_mirror.github_api import (
 )
 from repo_mirror.graphql_api import GraphQLClient
 from repo_mirror.host_limits import CONFIG_KEY, HostAdmission, HostLimits, source_host, take_admissible
+from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY, WipeThresholds
 from repo_mirror.journal import FailureJournal, ReleaseRecoveryError
 from repo_mirror.logging_utils import error_detail, safe_label, timed, timed_main
 from repo_mirror.repository import mirror_repository
@@ -101,6 +102,8 @@ def main(argv=None):
         token = AppTokenProvider(app_id or "", private_key, owner, account_type)
     entries = config["repositories"]
     host_limits = HostLimits.from_config(config.get(CONFIG_KEY), default=max_workers)
+    wipe_config = config.get(WIPE_DETECTION_KEY)
+    wipe_thresholds = WipeThresholds.from_config(wipe_config) if wipe_config is not None else None
     selected_urls = os.environ.get("MIRROR_SOURCE_URLS")
     custom = os.environ.get("MIRROR_DESTINATION_NAME", "")
     visibility = os.environ.get("MIRROR_VISIBILITY") or "unchanged"
@@ -362,6 +365,8 @@ def main(argv=None):
                         kwargs["source_repo"] = batched_sources[(source["owner"].lower(), name.lower())]
                     if journal is not None:
                         kwargs["journal"] = journal
+                    if wipe_thresholds is not None:
+                        kwargs["wipe_thresholds"] = wipe_thresholds
                     relocation = mirror_repository(source, name, owner, src, dst, token, account_type, **kwargs)
                 if isinstance(relocation, dict):
                     print(f"repository {repo_index} source relocation detected; migration deferred", file=sys.stderr, flush=True)

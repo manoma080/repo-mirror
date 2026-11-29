@@ -28,6 +28,7 @@ from repo_mirror.staleness import DEFAULT_INACTIVE_DAYS, begin, end, parse_inact
 from repo_mirror.config_json import LEGACY_CONFIG_ERROR, reject_legacy_config, unique_pairs
 from repo_mirror.constants import NAME
 from repo_mirror.forgejo_local import forgejo_source_identity
+from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY, WipeThresholds
 from repo_mirror.forgejo_source_adapter import PublicForgejoSourceAdapter
 from repo_mirror.github_api import AppTokenProvider
 
@@ -145,8 +146,10 @@ def normalize_named(sources):
     from repo_mirror.gitlab_onboarding_forgejo import PREFIX_WITH_GENERATED_MESSAGE, group_origin_key, translate_groups
     from repo_mirror.host_limits import CONFIG_KEY
     reject_legacy_config(sources)
-    if not isinstance(sources, dict) or set(sources) - {CONFIG_KEY, 'auto_discoveries', 'groups', GRAPHQL_CONFIG_KEY} != {'destinations', 'repositories'}:
+    if not isinstance(sources, dict) or set(sources) - {CONFIG_KEY, 'auto_discoveries', 'groups', GRAPHQL_CONFIG_KEY,
+                                                       WIPE_DETECTION_KEY} != {'destinations', 'repositories'}:
         raise ValueError('invalid named manifest')
+    WipeThresholds.from_config(sources.get(WIPE_DETECTION_KEY))
     if GRAPHQL_CONFIG_KEY in sources and type(sources[GRAPHQL_CONFIG_KEY]) is not bool:
         raise ValueError('graphql must be a boolean')
     normalized_rules = _normalize_auto_discoveries(sources['auto_discoveries']) if 'auto_discoveries' in sources else []
@@ -576,6 +579,11 @@ def main(argv=None):
         # The shared directory lock remains compatible with legacy exclusive
         # journal users and pins the directory inode across renames.
         result = 0
+        threshold_config = configured.get(WIPE_DETECTION_KEY) if isinstance(configured, dict) else None
+        # Unset means "keep the defaults"; passing nothing keeps the shared
+        # helper signatures unchanged for callers that do not configure it.
+        wipe_thresholds = WipeThresholds.from_config(threshold_config) if threshold_config is not None else None
+        sync_options = {'wipe_thresholds': wipe_thresholds} if wipe_thresholds is not None else {}
         for identity in requested:
             entry = mappings.get(identity)
             lock_targets = ([entry['destination_name'], entry.get('legacy_destination_name', entry['destination_name'])] if entry else [identity])
@@ -584,9 +592,11 @@ def main(argv=None):
                     if entry:
                         result |= _sync_requested(args, [identity], dest, token, local_token, secret, journal_dir,
                                                   mappings={identity: entry},
-                                                  configured=configured if isinstance(configured, dict) else None)
+                                                  configured=configured if isinstance(configured, dict) else None,
+                                                  **sync_options)
                     else:
-                        result |= _sync_requested(args, [identity], dest, token, local_token, secret, journal_dir)
+                        result |= _sync_requested(args, [identity], dest, token, local_token, secret, journal_dir,
+                                                  **sync_options)
         return result
     except (OSError, ValueError) as exc:
         print(f'FORGEJO_FAILURE: {safe_reason(exc, configuration=True)}', file=sys.stderr)
@@ -692,7 +702,8 @@ def resolve_relocation(configured, identity, metadata, port, owner, secret):
     return effective, moved['url'], report
 
 
-def _sync_requested(args, requested, dest, token, local_token, secret, journal_dir, *, mappings=None, configured=None):
+def _sync_requested(args, requested, dest, token, local_token, secret, journal_dir, *, mappings=None, configured=None,
+                    wipe_thresholds=None):
     failures = []
     inactive_count = 0
     for identity in requested:
@@ -804,7 +815,8 @@ def _sync_requested(args, requested, dest, token, local_token, secret, journal_d
             recovery_options = {'recovery_identity': recovery_identity} if entry and 'legacy_identity' in entry else {}
             if public_target and source['type'] == 'github':
                 recovery_options['anonymous_github'] = True
-            sync_refs(dest, name, git_source, source_token=source_token, expected=expected, **recovery_options)
+            sync_refs(dest, name, git_source, source_token=source_token, expected=expected,
+                      **(recovery_options | ({'wipe_thresholds': wipe_thresholds} if wipe_thresholds is not None else {})))
             guard()
             before = snapshot_refs(dest, name, git_source, source_token=source_token, expected=expected, **recovery_options)
             guard()
