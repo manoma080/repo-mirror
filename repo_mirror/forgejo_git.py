@@ -275,7 +275,8 @@ def plan_updates(desired, observed, is_ancestor):
     return updates
 
 
-def sync_refs(destination, name, source, *, source_token=None, expected=None, recovery_identity=None, anonymous_github=False):
+def sync_refs(destination, name, source, *, source_token=None, expected=None, recovery_identity=None,
+              anonymous_github=False, wipe_thresholds=None):
     """Reconcile heads and tags using the shared archive-before-wipe policy."""
     provenance = recovery_identity if recovery_identity is not None else source
     owner, repo = _source(source)
@@ -443,6 +444,7 @@ def sync_refs(destination, name, source, *, source_token=None, expected=None, re
             source_run, dest_run, store, source_url, destination_url,
             head[0][11:] if head else None, info.get("default_branch"), archive_factory,
             lambda ref, **kwargs: set_default(name, ref, **kwargs),
+            wipe_thresholds,
         )
         if not result:
             if head is not None:

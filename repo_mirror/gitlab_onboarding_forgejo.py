@@ -198,7 +198,9 @@ def validate_groups(groups):
 def onboard(document, source_api, destination_api, cas, owner, *, organization=False, project_factory=GitLabSourceAdapter, active_bindings=None):
     config = json.loads(document.decode('utf-8'), object_pairs_hook=unique_pairs)
     from repo_mirror.host_limits import CONFIG_KEY
-    if not isinstance(config, dict) or set(config) - {CONFIG_KEY, 'auto_discoveries'} != {'destinations', 'repositories', 'groups'}:
+    from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY
+    if not isinstance(config, dict) or set(config) - {CONFIG_KEY, 'auto_discoveries',
+                                                      WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'}:
         raise ValueError('invalid group manifest')
     validate_groups(config['groups'])
     translate_groups(config)

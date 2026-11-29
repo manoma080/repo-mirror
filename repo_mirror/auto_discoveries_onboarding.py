@@ -24,6 +24,7 @@ from repo_mirror.gitlab_onboarding_forgejo import (
     translate_groups,
 )
 from repo_mirror.host_limits import CONFIG_KEY
+from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY
 from repo_mirror.logging_utils import error_detail, safe_label
 from repo_mirror.migrations import blob_sha
 from repo_mirror.repository import validate_source_clone_url
@@ -883,7 +884,8 @@ def _validate_document(doc, runner):
         raise ValueError('invalid onboarding runner')
     if not isinstance(doc, dict):
         raise ValueError('invalid named manifest')
-    if 'groups' in doc and set(doc) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY} != {'destinations', 'repositories', 'groups'}:
+    if 'groups' in doc and set(doc) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
+                                       WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'}:
         raise ValueError('invalid group manifest')
     parse_manifest(doc)
     return {k: v for k, v in doc.items() if k != 'groups'} if 'groups' in doc else doc

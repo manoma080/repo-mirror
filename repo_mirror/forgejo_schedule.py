@@ -27,6 +27,7 @@ from repo_mirror.forgejo_sync import (HELPER_PATH_REQUIRED, INACTIVE_FIELDS, INA
                                       SAFE_REASONS, SOURCE_APP_OWNER_REQUIRED, parse_asset_max_bytes,
                                       parse_manifest, resolve_source_app_owner)
 from repo_mirror.host_limits import CONFIG_KEY, HostAdmission, HostLimits, source_host, take_admissible
+from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY
 from repo_mirror.logging_utils import error_detail, safe_label
 from repo_mirror.migrations_store import FileMigrations, MigrationsStore
 
@@ -248,7 +249,8 @@ def main(argv=None):
         if groups is not None:
             from repo_mirror.gitlab_onboarding_forgejo import translate_groups, validate_groups
             validate_groups(groups)
-            if set(sources) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY} != {'destinations', 'repositories', 'groups'} or not has_authority or args.asset_max_bytes is None:
+            if set(sources) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
+                               WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'} or not has_authority or args.asset_max_bytes is None:
                 raise ValueError('group onboarding requires authoritative config and asset limit')
             validate_sources(sources)
             worker_manifest = {k: v for k, v in sources.items() if k != 'groups'}

@@ -361,7 +361,7 @@ def validate_source_clone_url(source, name, metadata):
 
 @timed_repository
 def mirror_repository(source, name, owner, src, dst, token, account_type="organization", journal=None,
-                      *, existing_repo=_UNSET, source_repo=_UNSET):
+                      *, existing_repo=_UNSET, source_repo=_UNSET, wipe_thresholds=None):
     """Mirror one source repository to its destination: branches, tags, releases and assets."""
     print(
         f"repository started source_repo={safe_label(source.get('owner'))}/{safe_label(name)} target=destination",
@@ -548,6 +548,7 @@ def mirror_repository(source, name, owner, src, dst, token, account_type="organi
                 "dest_default": repo.get("default_branch"),
                 "archive_factory": archive_factory,
                 "switch_default": switch_default,
+                "wipe_thresholds": wipe_thresholds,
             },
         )
     recheck_pins()

@@ -148,11 +148,14 @@ def normalize_config(config):
     if not isinstance(config, dict):
         raise ValueError("config must be an object")
     reject_legacy_config(config)
-    if set(config) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY} != {'destinations', 'repositories'}:
+    from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY, WipeThresholds
+    if set(config) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
+                      WIPE_DETECTION_KEY} != {'destinations', 'repositories'}:
         raise ValueError('invalid named config fields')
     if GRAPHQL_CONFIG_KEY in config and type(config[GRAPHQL_CONFIG_KEY]) is not bool:
         raise ValueError('graphql must be a boolean')
     HostLimits.from_config(config.get(CONFIG_KEY), default=1)
+    WipeThresholds.from_config(config.get(WIPE_DETECTION_KEY))
     normalized_rules = _normalize_auto_discoveries(config['auto_discoveries']) if 'auto_discoveries' in config else []
     rules_by_url = {r['url']: r for r in normalized_rules}
     explicit_prefix_rules = [
@@ -261,6 +264,8 @@ def normalize_config(config):
     result = {'account_type': 'personal' if explicit else settings['account_type'], 'repositories': entries}
     if CONFIG_KEY in config:
         result[CONFIG_KEY] = dict(config[CONFIG_KEY])
+    if WIPE_DETECTION_KEY in config:
+        result[WIPE_DETECTION_KEY] = dict(config[WIPE_DETECTION_KEY])
     if GRAPHQL_CONFIG_KEY in config:
         result[GRAPHQL_CONFIG_KEY] = config[GRAPHQL_CONFIG_KEY]
     if explicit:

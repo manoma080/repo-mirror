@@ -59,7 +59,7 @@ exec /path/to/python3 /path/to/forgejo-launcher/auto_update.py \
 
 ## Configuration reference
 
-Both runners use the named JSON format with `destinations` and `repositories`, plus optional `auto_discoveries` and `host_concurrency_limits` (Forgejo also still accepts deprecated `groups` and legacy flat URL arrays).
+Both runners use the named JSON format with `destinations` and `repositories`, plus optional `auto_discoveries`, `host_concurrency_limits`, and `wipe_detection` (Forgejo also still accepts deprecated `groups` and legacy flat URL arrays).
 Legacy `sources` and `destination_account_type` keys are rejected.
 The GitHub runner reads `config.json` from `<owner>/repo-mirror-config`; the Forgejo scheduler reads `config-forgejo.json` (with `--config-repo`) or `config.json` (with `--forgejo-config-repo`).
 
@@ -153,6 +153,19 @@ Defaults are 16 concurrent workers on the GitHub runner and 4 (`--jobs`, 1–64)
 ```json
 {"host_concurrency_limits": {"default": 16, "git.example": 4}}
 ```
+
+### `wipe_detection`
+
+Tune the risk gate that archives a mirror before a destructive source rewrite is applied.
+A push counts as a wipe only when **both** percentages are met: the share of the previous default-branch tree's files that disappear, and the share of that branch's old commits that become unreachable from every current source branch and tag.
+Defaults are 75 and 75. Each value is an integer percentage from `1` to `100`; an omitted key keeps its default, and omitting the block entirely keeps both.
+
+```json
+{"wipe_detection": {"file_loss_percent": 75, "commit_loss_percent": 75}}
+```
+
+Raising a percentage makes the guard stricter (it triggers less often); lowering it archives more eagerly, which costs one extra private repository per trigger.
+See [docs/operations.md](docs/operations.md#wipe-protection-and-large-repository-seeding) for what the archive contains and when seeding skips detection.
 
 ## Day-two operations
 
