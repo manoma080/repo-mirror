@@ -323,6 +323,20 @@ sys.exit(0 if status == 143 else 1)
         assert not (tmp_path / 'result').exists()
 
 
+    def test_launcher_accepts_optional_top_level_blocks(self):
+        tmp = self.tmp_path
+        repo, helper = fixture(tmp)
+        config = {'destinations': {'local': {}},
+                  'repositories': [{'source': {'url': 'https://github.com/mirror-owner/mirror-one', 'id': 11},
+                                    'mirrors': {'local': {'name': 'mirror-one', 'id': 22}}}],
+                  'host_concurrency_limits': {'default': 2},
+                  'wipe_detection': {'file_loss_percent': 60, 'commit_loss_percent': 55}}
+        (repo / 'config-forgejo.json').write_text(json.dumps(config))
+        git(repo, 'add', '.'); git(repo, 'commit', '-m', 'optional blocks')
+        result = launch(tmp, repo, helper)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(json.loads((tmp / 'result').read_text())[0]), config)
+
     def test_lock_contention_preserves_unrelated_state(self):
         tmp_path = self.tmp_path
         repo, helper = fixture(tmp_path)

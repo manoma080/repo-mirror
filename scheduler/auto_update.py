@@ -303,7 +303,7 @@ def valid_manifest(sources):
         from_groups = 'groups' in sources
         group_ids = set()
         group_owners = set()
-        if from_groups and set(sources) - {'host_concurrency_limits', 'auto_discoveries'} == {'destinations', 'repositories', 'groups'}:
+        if from_groups and set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection'} == {'destinations', 'repositories', 'groups'}:
             groups = sources['groups']
             if not isinstance(groups, list) or not groups:
                 return False
@@ -341,7 +341,7 @@ def valid_manifest(sources):
             if 'auto_discoveries' not in sources and sources['repositories'] == []:
                 profile = next(iter(sources['destinations']), None) if isinstance(sources['destinations'], dict) else None
                 sources['repositories'] = [{'source': {'url': 'https://github.com/check/check'}, 'mirrors': {profile: {}}}]
-        if set(sources) - {'host_concurrency_limits', 'auto_discoveries'} != {'destinations', 'repositories'}:
+        if set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection'} != {'destinations', 'repositories'}:
             return False
         if 'auto_discoveries' in sources:
             validated_rules = _valid_auto_discoveries(sources['auto_discoveries'])
