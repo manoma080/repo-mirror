@@ -503,14 +503,22 @@ def mirror_repository(source, name, owner, src, dst, token, account_type="organi
     def switch_default(ref, *, initial_refs=None):
         nonlocal expected_default
         branch = ref.removeprefix("refs/heads/")
-        current = dst.request("GET", target)
-        actual = current.get("default_branch")
+        actual = dst.request("GET", target).get("default_branch")
+        # A repository that has just been created reports no default branch until
+        # the first push is reflected, and that value lags the push. Re-read
+        # before treating an absent default as a change made elsewhere.
+        for attempt in range(5):
+            if isinstance(actual, str):
+                break
+            time.sleep(0.25 * (attempt + 1))
+            actual = dst.request("GET", target).get("default_branch")
         # Only an observed empty destination can have its default selected by
         # the first push, and the selection must be among those pushed branches.
-        selected_on_first_push = (
-            initial_refs is not None
-            and isinstance(actual, str)
-            and "refs/heads/" + actual in initial_refs
+        # A destination that is still empty has no earlier default to protect, so
+        # a default chosen by our own push is not a change made elsewhere.
+        selected_on_first_push = initial_refs is not None and (
+            actual is None
+            or (isinstance(actual, str) and "refs/heads/" + actual in initial_refs)
         )
         if actual != expected_default and not selected_on_first_push:
             raise RuntimeError("destination default branch changed; refusing to switch")
