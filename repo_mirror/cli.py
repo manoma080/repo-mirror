@@ -149,10 +149,12 @@ def main(argv=None):
     pre_transaction = None
     onboarding_result = None
     recreate_result = None
-    has_pinned_explicit_github = any(
+    has_pinned_explicit_recoverable = any(
         'discovered_by' not in entry
-        and entry['type'] == 'github'
-        and source_api_base(entry) == GITHUB
+        and (
+            (entry['type'] == 'github' and source_api_base(entry) == GITHUB)
+            or entry['type'] == 'forgejo'
+        )
         and type(entry.get('mirror', {}).get('source_id')) is int
         and entry['mirror']['source_id'] > 0
         for entry in entries
@@ -168,9 +170,9 @@ def main(argv=None):
         management_store = store_from_environment(os.environ, args.config)
         if management_store is None:
             raise ValueError('auto-discovery onboarding requires authoritative management configuration')
-        if has_pinned_explicit_github:
+        if has_pinned_explicit_recoverable:
             recovery_store = management_store
-    elif has_pinned_explicit_github and (
+    elif has_pinned_explicit_recoverable and (
         (os.environ.get('MIRROR_MANAGEMENT_REPOSITORY') or os.environ.get('GITHUB_REPOSITORY'))
         and (os.environ.get('MIRROR_MANAGEMENT_TOKEN') or os.environ.get('MANAGEMENT_TOKEN') or os.environ.get('GH_TOKEN'))
         and os.path.basename(args.config) == 'config.json'
@@ -189,6 +191,7 @@ def main(argv=None):
 
         recovery_store = _lazy_recovery_store
     if recovery_store is not None:
+        from repo_mirror.auto_discoveries_onboarding import GitHubDestinationOnboardingAdapter
         from repo_mirror.source_recreate_recovery import recover_recreated_sources
 
         try:
@@ -196,10 +199,9 @@ def main(argv=None):
                 config_bytes,
                 recovery_store,
                 source_client,
-                dst,
-                token,
-                owner=owner,
-                account_type=account_type,
+                GitHubDestinationOnboardingAdapter(dst, owner, account_type),
+                {"https://github.com": ("x-access-token", token)},
+                github_metadata_token=token,
                 use_graphql=config.get(GRAPHQL_CONFIG_KEY, True),
                 selected_urls=selected_urls,
             )
@@ -313,10 +315,9 @@ def main(argv=None):
         plan.append((len(entries), entry, name))
     known_rules = {rule['url'] for rule in config.get('auto_discoveries', ())}
     plan = filter_plan(plan, selected_urls, case_insensitive=True, known_rules=known_rules)
-    recreate_conflicts = {}
-    if recreate_result is not None and recreate_result.conflicts:
-        for conflict in recreate_result.conflicts:
-            recreate_conflicts[(conflict.owner.lower(), conflict.name.lower(), conflict.pinned_id)] = conflict.reason
+    from repo_mirror.source_recreate_recovery import recreate_conflict_key, recreate_conflict_map
+
+    recreate_conflicts = recreate_conflict_map(recreate_result.conflicts) if recreate_result is not None else {}
     if onboarding_result is not None and onboarding_result.conflicts:
         from repo_mirror.auto_discoveries_onboarding import conflict_identity_keys
         from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
@@ -335,9 +336,17 @@ def main(argv=None):
                 ) not in conflicted
                 or (
                     'discovered_by' not in entry
-                    and entry['type'] == 'github'
-                    and source_api_base(entry) == GITHUB
-                    and (entry['owner'].lower(), name.lower(), entry.get('mirror', {}).get('source_id'))
+                    and (
+                        (entry['type'] == 'github' and source_api_base(entry) == GITHUB)
+                        or entry['type'] == 'forgejo'
+                    )
+                    and recreate_conflict_key(
+                        entry['type'],
+                        entry['base_url'],
+                        entry['owner'],
+                        name,
+                        entry.get('mirror', {}).get('source_id'),
+                    )
                     in recreate_conflicts
                 )
             )
@@ -380,10 +389,18 @@ def main(argv=None):
     for repo_index, (source_index, source, name) in enumerate(plan, 1):
         if (
             'discovered_by' not in source
-            and source['type'] == 'github'
-            and source_api_base(source) == GITHUB
+            and (
+                (source['type'] == 'github' and source_api_base(source) == GITHUB)
+                or source['type'] == 'forgejo'
+            )
         ):
-            conflict_key = (source['owner'].lower(), name.lower(), source.get('mirror', {}).get('source_id'))
+            conflict_key = recreate_conflict_key(
+                source['type'],
+                source['base_url'],
+                source['owner'],
+                name,
+                source.get('mirror', {}).get('source_id'),
+            )
             conflict_reason = recreate_conflicts.get(conflict_key)
             if conflict_reason is not None:
                 matched_recreate_keys.add(conflict_key)
@@ -416,7 +433,7 @@ def main(argv=None):
             failures.append((repo_index, error_detail(exc)))
     for conflict_key, conflict_reason in recreate_conflicts.items():
         if conflict_key not in matched_recreate_keys:
-            c_owner, c_name, _ = conflict_key
+            _, _, c_owner, c_name, _ = conflict_key
             failures.append((None, (c_owner, c_name, conflict_reason)))
     succeeded = 0
     relocations = []

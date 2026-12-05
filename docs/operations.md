@@ -90,7 +90,7 @@ When `ignore_releases` is enabled, the GitHub runner appends `(releases ignored;
 ## Failures and limits
 
 - A single failed repository or release does not stop other repositories or releases, but the batch exits non-zero.
-- On the GitHub runner with an authoritative management store, deleted-and-recreated explicit GitHub `repositories[]` entries are recovered before mirroring only when both `source.id` and `mirrors.<profile>.id` are pinned, `GET /repositories/{source.id}` returns HTTP 404, and graph-only fetches prove shared commit lineage with the existing mirror. Local runs without a store and GitLab/Forgejo sources continue to fail closed.
+- On both runners with an authoritative store, deleted-and-recreated explicit `github` and `forgejo` `repositories[]` entries are recovered before mirroring only when both `source.id` and `mirrors.<profile>.id` are pinned, `GET /repositories/{source.id}` (or `{base}/api/v1/repositories/{source.id}` for Forgejo) returns HTTP 404, and graph-only fetches prove shared commit lineage with the existing mirror (on the Forgejo runner, sweeping `github` sources requires App credentials or `GITHUB_TOKEN`). Local runs without a store and GitLab sources continue to fail closed.
 - Bad configuration, duplicate mirror names, or failed `auto_discoveries` onboarding stop the run before copying.
 - Empty source repositories push and delete nothing.
 - Removing the source marker (`[repo-mirror: ...]` on GitHub, `repo-mirror-source: ...` on Forgejo) from a mirror's description stops updates to that mirror.
@@ -117,8 +117,8 @@ To run the GitHub mirror locally, export `DESTINATION_OWNER`, `MIRROR_TIMESTAMP_
 | `repo_mirror/repository.py` | Per-repository Git, release, asset, marker, and cache orchestration. |
 | `repo_mirror/github_api.py` | HTTP client, GitHub App token renewal, rate-limit cooldowns, and asset transfers. |
 | `repo_mirror/git_sync.py`, `snapshot_push.py`, `wipe_detection.py` | Git snapshots, lease-protected pushes, large-repo seeding, and wipe detection. |
-| `repo_mirror/auto_discoveries_onboarding.py` | Fail-closed `auto_discoveries` onboarding, ID pinning, and GitHub deletion adoption. |
-| `repo_mirror/source_recreate_recovery.py` | Explicit GitHub source-recreate recovery with 404 proof, lineage gate, archive rename, and CAS re-pin. |
+| `repo_mirror/auto_discoveries_onboarding.py` | Fail-closed `auto_discoveries` onboarding, ID pinning, and GitHub/Forgejo deletion adoption. |
+| `repo_mirror/source_recreate_recovery.py` | Runner-agnostic GitHub/Forgejo source-recreate recovery with 404 proof, lineage gate, archive rename, and CAS re-pin. |
 | `repo_mirror/migrations.py` | Shared post-batch relocation transaction engine. |
 | `repo_mirror/forgejo_schedule.py`, `forgejo_sync.py` | Self-hosted Forgejo batch scheduler and per-repository worker. |
 | `scheduler/auto_update.py`, `github_app.py`, `forgejo-actions.yml` | Standalone Forgejo launcher, GitHub App helper, and workflow template. |

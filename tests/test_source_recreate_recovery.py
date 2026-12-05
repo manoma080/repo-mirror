@@ -11,6 +11,10 @@ from unittest.mock import patch
 from test_auto_discoveries_onboarding import FakeDestinationAPI, FakeSourceAPI, FakeStore, _http_error
 
 from repo_mirror import cli
+from repo_mirror.auto_discoveries_onboarding import (
+    ForgejoDestinationOnboardingAdapter,
+    GitHubDestinationOnboardingAdapter,
+)
 from repo_mirror.source_recreate_recovery import (
     LineageCheckResult,
     check_commit_lineage,
@@ -156,18 +160,28 @@ class SourceRecreateRecoveryTests(unittest.TestCase):
         secret.start()
         self.addCleanup(secret.stop)
 
-    def _run_recovery(self, doc, src_api, dst_api, *, selected_urls=None, stamp="20261205T010203Z"):
+    def _run_recovery(
+        self,
+        doc,
+        src_api,
+        dst_api,
+        *,
+        selected_urls=None,
+        stamp="20261205T010203Z",
+        github_metadata_token="tok",
+    ):
         raw = _encode(doc)
         store = FakeStore(raw)
         stream = io.StringIO()
+        adapter = GitHubDestinationOnboardingAdapter(dst_api, "dest", "personal")
+        creds = {"https://github.com": ("x-access-token", "tok")} if github_metadata_token else {}
         result = recover_recreated_sources(
             raw,
             store,
             lambda _s: src_api,
-            dst_api,
-            "tok",
-            owner="dest",
-            account_type="personal",
+            adapter,
+            creds,
+            github_metadata_token=github_metadata_token,
             use_graphql=False,
             selected_urls=selected_urls,
             archive_timestamp=stamp,
@@ -329,10 +343,9 @@ class SourceRecreateRecoveryTests(unittest.TestCase):
                 raw,
                 store,
                 lambda _s: src,
-                dst,
-                "tok",
-                owner="dest",
-                account_type="personal",
+                GitHubDestinationOnboardingAdapter(dst, "dest", "personal"),
+                {"https://github.com": ("x-access-token", "tok")},
+                github_metadata_token="tok",
                 use_graphql=False,
                 archive_timestamp="20261205T010203Z",
                 stream=io.StringIO(),
@@ -429,7 +442,7 @@ class SourceRecreateRecoveryTests(unittest.TestCase):
         self.assertEqual(store.publish_calls, 0)
         self.assertFalse(any(m == "PATCH" for m, _, _ in dst.calls))
 
-    def test_gitlab_and_forgejo_explicit_entries_unaffected(self):
+    def test_gitlab_unaffected_and_forgejo_explicit_entries_recover(self):
         doc = {
             "graphql": False,
             "destinations": {"main": {"account_type": "personal"}},
@@ -438,13 +451,243 @@ class SourceRecreateRecoveryTests(unittest.TestCase):
                 {"source": {"type": "forgejo", "url": "https://codeberg.org/alice/fj", "id": 12}, "mirrors": {"main": {"id": 22}}},
             ],
         }
-        src = FakeSourceAPI()
-        dst = FakeDestinationAPI()
-        result, store, _ = self._run_recovery(doc, src, dst)
-        self.assertEqual(result.recovered, ())
+        src = FakeSourceAPI(
+            routes={
+                "https://codeberg.org/api/v1/repos/alice/fj": {
+                    "id": 99,
+                    "name": "fj",
+                    "full_name": "alice/fj",
+                    "clone_url": "https://codeberg.org/alice/fj.git",
+                    "default_branch": "main",
+                },
+            }
+        )
+        dst = FakeDestinationAPI(
+            existing={
+                "mirror-alice-fj": _dest_repo(
+                    dest_name="mirror-alice-fj",
+                    dest_id=22,
+                    src_owner="alice",
+                    src_name="fj",
+                    marker_override="[repo-mirror: forgejo:https://codeberg.org/alice/fj]",
+                )
+            }
+        )
+        with patch(
+            "repo_mirror.source_recreate_recovery.check_commit_lineage",
+            return_value=LineageCheckResult(True),
+        ):
+            result, store, out = self._run_recovery(doc, src, dst)
+        self.assertEqual(len(result.recovered), 1)
+        self.assertEqual(result.recovered[0].source_type, "forgejo")
+        self.assertEqual(result.recovered[0].old_id, 12)
+        self.assertEqual(result.recovered[0].new_id, 99)
         self.assertEqual(result.conflicts, ())
-        self.assertEqual(src.requests, [])
+        self.assertEqual(store.publish_calls, 1)
+        self.assertFalse(any("gitlab" in url for url in src.requests))
+        self.assertIn("source recreated source_id=12 new_id=99", out)
+
+    def test_no_github_token_skips_github_sweep_logs_once_and_still_sweeps_forgejo(self):
+        doc = {
+            "graphql": False,
+            "destinations": {"main": {"account_type": "personal"}},
+            "repositories": [
+                {"source": {"url": "https://github.com/alice/gh", "id": 11}, "mirrors": {"main": {"id": 21}}},
+                {"source": {"type": "forgejo", "url": "https://codeberg.org/alice/fj", "id": 12}, "mirrors": {"main": {"id": 22}}},
+            ],
+        }
+        src = FakeSourceAPI(
+            routes={
+                "https://codeberg.org/api/v1/repos/alice/fj": {
+                    "id": 99,
+                    "name": "fj",
+                    "full_name": "alice/fj",
+                    "clone_url": "https://codeberg.org/alice/fj.git",
+                    "default_branch": "main",
+                },
+            }
+        )
+        dst = FakeDestinationAPI(
+            existing={
+                "mirror-alice-fj": _dest_repo(
+                    dest_name="mirror-alice-fj",
+                    dest_id=22,
+                    src_owner="alice",
+                    src_name="fj",
+                    marker_override="[repo-mirror: forgejo:https://codeberg.org/alice/fj]",
+                )
+            }
+        )
+        with patch(
+            "repo_mirror.source_recreate_recovery.check_commit_lineage",
+            return_value=LineageCheckResult(True),
+        ):
+            result, store, out = self._run_recovery(doc, src, dst, github_metadata_token=None)
+        self.assertEqual(len(result.recovered), 1)
+        self.assertEqual(result.recovered[0].source_type, "forgejo")
+        self.assertEqual(result.conflicts, ())
+        self.assertEqual(store.publish_calls, 1)
+        self.assertFalse(any("api.github.com" in url for url in src.requests))
+        self.assertEqual(
+            out.count("source recreate recovery skipped for github sources: no GitHub token available"),
+            1,
+        )
+
+    def test_forgejo_destination_rename_readback_mismatch_leaves_pin_untouched(self):
+        from test_auto_discoveries_forgejo import FakeForgejoAPI
+
+        doc = {
+            "destinations": {"local": {}},
+            "repositories": [
+                {"source": {"type": "forgejo", "url": "https://codeberg.org/alice/demo", "id": 101}, "mirrors": {"local": {"id": 7001}}},
+            ],
+        }
+        raw = _encode(doc)
+        store = FakeStore(raw)
+        src = FakeSourceAPI(
+            routes={
+                "https://codeberg.org/api/v1/repos/alice/demo": {
+                    "id": 202,
+                    "name": "demo",
+                    "full_name": "alice/demo",
+                    "clone_url": "https://codeberg.org/alice/demo.git",
+                    "default_branch": "main",
+                },
+            }
+        )
+        fj_dst = FakeForgejoAPI(
+            owner="dest",
+            existing={
+                "demo": {
+                    "id": 7001,
+                    "name": "demo",
+                    "full_name": "dest/demo",
+                    "private": True,
+                    "description": "repo-mirror-source: codeberg.org/alice/demo",
+                    "default_branch": "main",
+                }
+            },
+        )
+        fj_dst.rename_readback_override = {"id": 9999}
+        adapter = ForgejoDestinationOnboardingAdapter(fj_dst, "dest")
+        with patch("repo_mirror.source_recreate_recovery.check_commit_lineage", return_value=LineageCheckResult(True)):
+            result = recover_recreated_sources(
+                raw,
+                store,
+                lambda _s: src,
+                adapter,
+                {"http://127.0.0.1:3000": ("oauth2", fj_dst.token)},
+                archive_timestamp="20261205T010203Z",
+                stream=io.StringIO(),
+            )
+        self.assertEqual(result.recovered, ())
+        self.assertEqual(len(result.conflicts), 1)
+        self.assertEqual(result.conflicts[0].reason, "recreated source destination rename verification failed")
+        self.assertFalse(any(m == "POST" for m, _, _ in fj_dst.calls))
         self.assertEqual(store.publish_calls, 0)
+
+    def test_forgejo_destination_initialized_marker_accepted_and_retry_idempotent(self):
+        from test_auto_discoveries_forgejo import FakeForgejoAPI
+
+        for suffix in ("", " [repo-mirror:initializing:v1]", " [repo-mirror:initialized:v1]"):
+            with self.subTest(suffix=suffix):
+                doc = {
+                    "destinations": {"local": {}},
+                    "repositories": [
+                        {"source": {"type": "forgejo", "url": "https://codeberg.org/alice/demo", "id": 101}, "mirrors": {"local": {"id": 7001}}},
+                    ],
+                }
+                raw = _encode(doc)
+                store = FakeStore(raw)
+                src = FakeSourceAPI(
+                    routes={
+                        "https://codeberg.org/api/v1/repos/alice/demo": {
+                            "id": 202,
+                            "name": "demo",
+                            "full_name": "alice/demo",
+                            "clone_url": "https://codeberg.org/alice/demo.git",
+                            "default_branch": "main",
+                        },
+                    }
+                )
+                fj_dst = FakeForgejoAPI(
+                    owner="dest",
+                    existing={
+                        "demo-wipe-20261205T000000Z": {
+                            "id": 7001,
+                            "name": "demo-wipe-20261205T000000Z",
+                            "full_name": "dest/demo-wipe-20261205T000000Z",
+                            "private": True,
+                            "description": "repo-mirror-source: codeberg.org/alice/demo" + suffix,
+                            "default_branch": "main",
+                        }
+                    },
+                )
+                adapter = ForgejoDestinationOnboardingAdapter(fj_dst, "dest")
+                with patch("repo_mirror.source_recreate_recovery.check_commit_lineage", return_value=LineageCheckResult(True)):
+                    result = recover_recreated_sources(
+                        raw,
+                        store,
+                        lambda _s, s=src: s,
+                        adapter,
+                        {"http://127.0.0.1:3000": ("oauth2", fj_dst.token)},
+                        archive_timestamp="20261205T010203Z",
+                        stream=io.StringIO(),
+                    )
+                self.assertEqual(len(result.recovered), 1)
+                self.assertEqual(result.recovered[0].archive_name, "demo-wipe-20261205T000000Z")
+                self.assertFalse(any(m == "PATCH" for m, _, _ in fj_dst.calls))
+                self.assertEqual(store.publish_calls, 1)
+
+    def test_forgejo_source_with_custom_port_recovers_on_forgejo_runner(self):
+        from test_auto_discoveries_forgejo import FakeForgejoAPI
+
+        doc = {
+            "destinations": {"local": {}},
+            "repositories": [
+                {"source": {"type": "forgejo", "url": "https://forge.example:8443/alice/demo", "id": 101}, "mirrors": {"local": {"id": 7001}}},
+            ],
+        }
+        raw = _encode(doc)
+        store = FakeStore(raw)
+        src = FakeSourceAPI(
+            routes={
+                "https://forge.example:8443/api/v1/repos/alice/demo": {
+                    "id": 202,
+                    "name": "demo",
+                    "full_name": "alice/demo",
+                    "clone_url": "https://forge.example:8443/alice/demo.git",
+                    "default_branch": "main",
+                },
+            }
+        )
+        fj_dst = FakeForgejoAPI(
+            owner="dest",
+            existing={
+                "demo": {
+                    "id": 7001,
+                    "name": "demo",
+                    "full_name": "dest/demo",
+                    "private": True,
+                    "description": "repo-mirror-source: forge.example:8443/alice/demo",
+                    "default_branch": "main",
+                }
+            },
+        )
+        adapter = ForgejoDestinationOnboardingAdapter(fj_dst, "dest")
+        with patch("repo_mirror.source_recreate_recovery.check_commit_lineage", return_value=LineageCheckResult(True)):
+            result = recover_recreated_sources(
+                raw,
+                store,
+                lambda _s: src,
+                adapter,
+                {"http://127.0.0.1:3000": ("oauth2", fj_dst.token)},
+                archive_timestamp="20261205T010203Z",
+                stream=io.StringIO(),
+            )
+        self.assertEqual(len(result.recovered), 1)
+        self.assertEqual(result.recovered[0].new_id, 202)
+        self.assertEqual(store.publish_calls, 1)
 
     def test_selected_urls_scopes_recovery_to_matching_entries(self):
         doc = _explicit_doc(
@@ -905,9 +1148,9 @@ class CliRecreateRecoveryTests(unittest.TestCase):
             raw,
             store,
             lambda _s: src,
-            dst,
-            failing_token,
-            owner="dest",
+            GitHubDestinationOnboardingAdapter(dst, "dest", "personal"),
+            {"https://github.com": ("x-access-token", failing_token)},
+            github_metadata_token="tok",
             use_graphql=False,
         )
         self.assertEqual(result.config_bytes, raw)
@@ -950,8 +1193,15 @@ class CliRecreateRecoveryTests(unittest.TestCase):
                 # Simulate callable token raising inside cli.main via recover_recreated_sources
                 original_recover = recover_recreated_sources
 
-                def recover_with_raising_token(cfg_b, st, sc, d, _tok, **kw):
-                    return original_recover(cfg_b, st, sc, d, failing_token, **kw)
+                def recover_with_raising_token(cfg_b, st, sc, adapter, _creds, **kw):
+                    return original_recover(
+                        cfg_b,
+                        st,
+                        sc,
+                        adapter,
+                        {"https://github.com": ("x-access-token", failing_token)},
+                        **kw,
+                    )
 
                 with patch("repo_mirror.source_recreate_recovery.recover_recreated_sources", side_effect=recover_with_raising_token):
                     cli.main(["--config", cfg_path])

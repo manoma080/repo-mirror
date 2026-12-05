@@ -1,5 +1,6 @@
 """Run a Forgejo mirror batch under one lock, refreshing GitHub App tokens per source."""
 import argparse
+import copy
 import fcntl
 import json
 import math
@@ -32,6 +33,23 @@ from repo_mirror.logging_utils import error_detail, safe_label
 from repo_mirror.migrations_store import FileMigrations, MigrationsStore
 
 SOURCE = re.compile(r'https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}')
+
+
+def _filter_retained_group_entries(entries, groups):
+    """Strip retained gitlab-<24hex> pins when no groups rule authorizes them."""
+    if groups:
+        return entries
+    # The generated namespace remains reserved even if its group was
+    # removed entirely; retained pins alone do not authorize a sync.
+    return [
+        entry
+        for entry in entries
+        if not (
+            entry.get('source_type') == 'gitlab'
+            and not entry.get('discovered_by')
+            and re.fullmatch(r'gitlab-[0-9a-f]{24}', entry.get('destination_name', ''))
+        )
+    ]
 
 
 class _ActiveRepository:
@@ -158,9 +176,32 @@ def resolve_installation_id(explicit=None):
     return installation
 
 
+def _resolve_github_source_token(args):
+    from repo_mirror.forgejo_sync import read_secure_file
+    from repo_mirror.github_api import AppTokenProvider
+
+    if getattr(args, 'app_id', None) and getattr(args, 'private_key_file', None):
+        private_key = read_secure_file(args.private_key_file)[0]
+        app_owner = resolve_source_app_owner(getattr(args, 'source_app_owner', None))
+        return AppTokenProvider(args.app_id, private_key, app_owner, role='source')
+    token = os.environ.get('GITHUB_TOKEN') or None
+    if token and ('\n' in token or '\r' in token):
+        raise ValueError('invalid GITHUB_TOKEN')
+    return token
+
+
+def _forgejo_git_credentials(destination_api, github_token=None):
+    creds = {
+        destination_api.base_url.rstrip('/'): ('oauth2', destination_api.token),
+    }
+    if github_token is not None:
+        creds['https://github.com'] = ('x-access-token', github_token)
+    return creds
+
+
 def _build_auto_discovery_source_client(args):
-    from repo_mirror.forgejo_sync import read_owner_secret, read_secure_file
-    from repo_mirror.github_api import AppTokenProvider, SourceAPI
+    from repo_mirror.forgejo_sync import read_owner_secret
+    from repo_mirror.github_api import SourceAPI
 
     clients = {}
 
@@ -171,14 +212,7 @@ def _build_auto_discovery_source_client(args):
         if key in clients:
             return clients[key]
         if kind == 'github':
-            if args.app_id and args.private_key_file:
-                private_key = read_secure_file(args.private_key_file)[0]
-                app_owner = resolve_source_app_owner(getattr(args, 'source_app_owner', None))
-                token = AppTokenProvider(args.app_id, private_key, app_owner, role='source')
-            else:
-                token = os.environ.get('GITHUB_TOKEN') or None
-                if token and ('\n' in token or '\r' in token):
-                    raise ValueError('invalid GITHUB_TOKEN')
+            token = _resolve_github_source_token(args)
             client = SourceAPI(token)
             client.restrict_origin('https://api.github.com')
         elif kind == 'gitlab':
@@ -276,13 +310,8 @@ def main(argv=None):
             if 'account_type' in settings and (settings['account_type'] == 'organization') != args.organization:
                 raise ValueError('destination account type mismatch')
         entries = parse_manifest(worker_manifest) if not groups or worker_manifest.get('repositories') else []
-        if not groups and isinstance(worker_manifest, dict):
-            # The generated namespace remains reserved even if its group was
-            # removed entirely; retained pins alone do not authorize a sync.
-            entries = [entry for entry in entries if not (
-                entry.get('source_type') == 'gitlab' and
-                not entry.get('discovered_by') and
-                re.fullmatch(r'gitlab-[0-9a-f]{24}', entry.get('destination_name', '')))]
+        if isinstance(worker_manifest, dict):
+            entries = _filter_retained_group_entries(entries, groups)
         if args.asset_max_bytes is None and any(
                 e.get('source_type') == 'gitlab' or e['url'].startswith('https://gitlab.com/') for e in entries):
             raise ValueError('Forgejo asset byte limit must be configured')
@@ -421,6 +450,123 @@ def main(argv=None):
                     except Exception:
                         print('Migration: FAILED: unexpected migration failure', flush=True)
                         return 1
+                recreate_result = None
+                if has_authority and not recorded:
+                    from repo_mirror.adhoc import parse_repo_url
+                    from repo_mirror.auto_discoveries_onboarding import (
+                        CASConfigStore,
+                        ForgejoDestinationOnboardingAdapter,
+                    )
+                    from repo_mirror.forgejo_git import LocalForgejoAPI
+                    from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
+                    from repo_mirror.source_recreate_recovery import recover_recreated_sources
+
+                    def _recovery_store():
+                        nonlocal transaction
+                        if transaction is None:
+                            transaction = forgejo_migration.build_migration(args, secret)
+                        if transaction is None:
+                            return None
+                        return CASConfigStore(transaction.cas)
+
+                    destination_api = getattr(getattr(transaction, 'destination', None), 'api', None)
+                    if destination_api is None:
+                        destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                    try:
+                        github_token = _resolve_github_source_token(args)
+                        recreate_result = recover_recreated_sources(
+                            manifest_bytes,
+                            _recovery_store,
+                            _build_auto_discovery_source_client(args),
+                            ForgejoDestinationOnboardingAdapter(
+                                destination_api,
+                                args.owner,
+                                organization=args.organization,
+                            ),
+                            _forgejo_git_credentials(destination_api, github_token),
+                            github_metadata_token=github_token,
+                            use_graphql=sources.get(GRAPHQL_CONFIG_KEY, True) if isinstance(sources, dict) else True,
+                            selected_urls=selected,
+                            stream=sys.stdout,
+                        )
+                        if recreate_result.config_bytes != manifest_bytes:
+                            next_manifest_bytes = recreate_result.config_bytes
+                            updated_auth = json.loads(
+                                next_manifest_bytes.decode('utf-8'),
+                                object_pairs_hook=unique_pairs,
+                            )
+                            if selected is not None and transient:
+                                profile = next(iter(worker_manifest['destinations']))
+                                next_worker_manifest = copy.deepcopy(worker_manifest)
+                                recovered_by_key = {
+                                    (
+                                        r.source_type,
+                                        group_origin_key(r.base_url),
+                                        r.owner.lower(),
+                                        r.name.lower(),
+                                        r.old_id,
+                                    ): r
+                                    for r in recreate_result.recovered
+                                }
+                                for repo_entry in next_worker_manifest['repositories']:
+                                    src_cfg = repo_entry['source']
+                                    rk, rb, ro, rn = parse_repo_url(
+                                        src_cfg['url'],
+                                        source_type=src_cfg.get('type'),
+                                        allow_forgejo_port=True,
+                                    )
+                                    rec = recovered_by_key.get(
+                                        (rk, group_origin_key(rb), ro.lower(), rn.lower(), src_cfg.get('id'))
+                                    )
+                                    if rec is not None:
+                                        src_cfg['id'] = rec.new_id
+                                        if src_cfg['url'] not in isolated:
+                                            for auth_entry in updated_auth['repositories']:
+                                                if (
+                                                    auth_entry['source']['url'] == src_cfg['url']
+                                                    and auth_entry['source'].get('id') == rec.new_id
+                                                ):
+                                                    repo_entry['mirrors'][profile]['id'] = auth_entry['mirrors'][profile]['id']
+                                                    break
+                                next_entries = _filter_retained_group_entries(
+                                    [e for e in parse_manifest(next_worker_manifest) if e['url'] in selected],
+                                    groups,
+                                )
+                                snapshot.write_text(json.dumps(next_worker_manifest), encoding='utf-8')
+                            else:
+                                next_worker_manifest = {k: v for k, v in updated_auth.items() if k != 'groups'}
+                                all_entries = _filter_retained_group_entries(
+                                    parse_manifest(next_worker_manifest) if next_worker_manifest['repositories'] else [],
+                                    groups,
+                                )
+                                next_entries = (
+                                    [e for e in all_entries if e['url'] in selected]
+                                    if selected is not None
+                                    else all_entries
+                                )
+                                if 'groups' in updated_auth:
+                                    snapshot.write_text(json.dumps(next_worker_manifest), encoding='utf-8')
+                                else:
+                                    snapshot.write_bytes(next_manifest_bytes)
+                            manifest_bytes = next_manifest_bytes
+                            worker_manifest = next_worker_manifest
+                            entries = next_entries
+                    except Exception as exc:
+                        recreate_result = None
+                        print(
+                            f'source recreate recovery skipped: {error_detail(exc)}',
+                            file=sys.stdout,
+                            flush=True,
+                        )
+                recreate_conflicts = {}
+                if recreate_result is not None and recreate_result.conflicts:
+                    from repo_mirror.adhoc import parse_repo_url
+                    from repo_mirror.source_recreate_recovery import (
+                        recreate_conflict_key,
+                        recreate_conflict_map,
+                    )
+
+                    recreate_conflicts = recreate_conflict_map(recreate_result.conflicts)
                 onboarding_result = None
                 if (groups or auto_discoveries) and selected is None:
                     if recorded:
@@ -460,6 +606,7 @@ def main(argv=None):
                         profile = next(iter(expanded['destinations']))
                         active_bindings = onboarding_result.active_group_bindings
                         conflicted = conflict_identity_keys(onboarding_result.conflicts)
+                        from repo_mirror.source_recreate_recovery import recreate_conflict_key
                         def scheduled_auto(repo):
                             source = repo['source']
                             if conflicted:
@@ -468,7 +615,23 @@ def main(argv=None):
                                     source_type=source.get('type'),
                                     allow_forgejo_port=True,
                                 )
-                                if (
+                                keep_recreate_conflict = (
+                                    'discovered_by' not in repo
+                                    and bool(recreate_conflicts)
+                                    and (
+                                        (kind == 'github' and base.lower() == 'https://github.com')
+                                        or kind == 'forgejo'
+                                    )
+                                    and recreate_conflict_key(
+                                        kind,
+                                        base,
+                                        repo_owner,
+                                        repo_name,
+                                        source.get('id'),
+                                    )
+                                    in recreate_conflicts
+                                )
+                                if not keep_recreate_conflict and (
                                     kind,
                                     group_origin_key(base),
                                     repo_owner.lower(),
@@ -506,7 +669,31 @@ def main(argv=None):
                 source_urls = {entry['url'] for entry in entries}
                 host_limits = HostLimits.from_config(
                     sources.get(CONFIG_KEY) if isinstance(sources, dict) else None, default=args.jobs)
-                queue = deque(enumerate((entry['url'] for entry in entries), 1))
+                matched_recreate_keys = set()
+                unmatched_recreate_failures = 0
+                queued_entries = []
+                for index, entry in enumerate(entries, 1):
+                    if recreate_conflicts and 'discovered_by' not in entry and 'source_id' in entry:
+                        ek, eb, eo, en = parse_repo_url(
+                            entry['url'],
+                            source_type=entry.get('source_type'),
+                            allow_forgejo_port=True,
+                        )
+                        ckey = recreate_conflict_key(ek, eb, eo, en, entry['source_id'])
+                        if ckey in recreate_conflicts:
+                            matched_recreate_keys.add(ckey)
+                            failures += 1
+                            print(f'Repository {index}: FAILED: {recreate_conflicts[ckey]}', flush=True)
+                            continue
+                    queued_entries.append((index, entry['url']))
+                unmatched_index = len(entries)
+                for ckey, conflict_reason in recreate_conflicts.items():
+                    if ckey not in matched_recreate_keys:
+                        unmatched_index += 1
+                        failures += 1
+                        unmatched_recreate_failures += 1
+                        print(f'Repository {unmatched_index}: FAILED: {conflict_reason}', flush=True)
+                queue = deque(queued_entries)
                 admission = HostAdmission(host_limits)
                 active = {}
 
@@ -716,9 +903,13 @@ def main(argv=None):
                                 print(f'Migration {index}: FAILED: unexpected migration failure', flush=True)
                                 break
                             print(f'Migration {index}: OK', flush=True)
-                summary = f'Batch: {len(entries) - failures} succeeded, {failures} failed'
+                recovered_count = len(recreate_result.recovered) if recreate_result is not None else 0
+                succeeded = max(0, len(entries) - (failures - unmatched_recreate_failures))
+                summary = f'Batch: {succeeded} succeeded, {failures} failed'
                 if inactive:
                     summary += f', {inactive} inactive'
+                if recovered_count:
+                    summary += f', {recovered_count} recovered'
                 print('\n===== Summary =====', flush=True)
                 print(summary, flush=True)
                 if onboarding_result is not None:

@@ -354,7 +354,9 @@ def _utc_timestamp():
     return datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
 
 
-def _confirm_github_source_deleted(rule, pinned_id, api):
+def _confirm_source_deleted(rule, pinned_id, api):
+    if rule.get('type') not in ('github', 'forgejo'):
+        return 'error', 'could not confirm upstream repository deletion'
     try:
         data = api.request('GET', f"{source_api_base(rule)}/repositories/{pinned_id}")
     except HTTPError as exc:
@@ -368,6 +370,9 @@ def _confirm_github_source_deleted(rule, pinned_id, api):
     if isinstance(data, dict):
         return 'alive', None
     return 'error', 'could not confirm upstream repository deletion'
+
+
+_confirm_github_source_deleted = _confirm_source_deleted
 
 
 def _build_planned_induction(effective_rule, name, source_id, clone_url, full_name, source_is_public, runner):
@@ -402,7 +407,7 @@ def _build_planned_induction(effective_rule, name, source_id, clone_url, full_na
     )
 
 
-def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, api, *, runner='github', raw_index=None):
+def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, api, *, runner='github', raw_index=None, can_rename=True):
     allow_forgejo_port = runner == 'forgejo'
     from_groups = bool(rule.get('_from_groups'))
     owner_info = resolve_owner(rule, api)
@@ -514,8 +519,8 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
                 raise ValueError('source repository id mismatch or missing')
 
             can_adopt = (
-                runner == 'github'
-                and effective_rule['type'] == 'github'
+                can_rename
+                and effective_rule['type'] in ('github', 'forgejo')
                 and not from_groups
                 and 'discovered_by' in matched.entry
             )
@@ -533,7 +538,7 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
                 handled_entry_ids.add(id(matched.entry))
                 continue
 
-            status, reason = _confirm_github_source_deleted(effective_rule, pinned_id, api)
+            status, reason = _confirm_source_deleted(effective_rule, pinned_id, api)
             if status != 'deleted':
                 conflicts.append(
                     IdentityConflict(
@@ -688,15 +693,44 @@ class CASConfigStore:
 class GitHubDestinationOnboardingAdapter:
     """Destination adapter for GitHub onboarding (byte-identical to original GitHub flow)."""
 
+    allow_forgejo_port = False
+
     def __init__(self, dst, owner, account_type):
         self.dst = dst
         self.owner = owner
         self.account_type = account_type
         self._created_state = {}
 
+    def marker_for_source(self, source_stub, src_name):
+        return source_marker(source_stub, src_name)
+
     def marker_for(self, item):
         source_stub = {'type': item.source_type, 'base_url': item.base_url, 'owner': item.owner}
-        return source_marker(source_stub, item.name)
+        return self.marker_for_source(source_stub, item.name)
+
+    def check_marker(self, repo, marker):
+        check_existing(repo, marker)
+
+    def default_destination_name(self, source_stub, mirror_cfg, src_name):
+        return destination_name({**source_stub, 'mirror': mirror_cfg}, src_name)
+
+    def git_url(self, repo_name):
+        return f'https://github.com/{self.owner}/{repo_name}.git'
+
+    def validate_config(self, doc):
+        return normalize_config(doc)
+
+    def get_repository_by_id(self, repository_id):
+        try:
+            repo = self.dst.request('GET', f'{GITHUB}/repositories/{repository_id}')
+        except HTTPError as exc:
+            if not_found(exc):
+                exc.close()
+                return None
+            raise
+        if not isinstance(repo, dict) or type(repo.get('id')) is not int or repo['id'] != repository_id:
+            return None
+        return repo
 
     def _repo_target(self, dest_name):
         return f"{GITHUB}/repos/{quote(self.owner, safe='')}/{quote(dest_name, safe='')}"
@@ -788,6 +822,8 @@ class GitHubDestinationOnboardingAdapter:
 class ForgejoDestinationOnboardingAdapter:
     """Destination adapter for local Forgejo onboarding via the sync API path."""
 
+    allow_forgejo_port = True
+
     def __init__(self, api, owner, *, organization=False):
         self.api = api
         self.owner = _name(owner)
@@ -797,9 +833,70 @@ class ForgejoDestinationOnboardingAdapter:
     def _helper(self):
         return ForgejoDestination(self.api, self.owner, organization=self.organization)
 
-    def marker_for(self, item):
-        identity = parse_source(f'{item.base_url}/{item.owner}/{item.name}', item.source_type)
+    def marker_for_source(self, source_stub, src_name):
+        identity = parse_source(
+            f"{source_stub['base_url']}/{source_stub['owner']}/{src_name}",
+            source_stub['type'],
+        )
         return _source_marker(identity)
+
+    def marker_for(self, item):
+        source_stub = {'type': item.source_type, 'base_url': item.base_url, 'owner': item.owner}
+        return self.marker_for_source(source_stub, item.name)
+
+    def check_marker(self, repo, marker):
+        if repo is not None and repo.get('description') not in (
+            marker,
+            marker + ' [repo-mirror:initializing:v1]',
+            marker + ' [repo-mirror:initialized:v1]',
+        ):
+            raise RuntimeError('destination collision: repository has no matching source marker')
+
+    def default_destination_name(self, source_stub, mirror_cfg, src_name):
+        name = mirror_cfg.get('name', src_name)
+        if not isinstance(name, str) or len(name) > 100:
+            raise ValueError('invalid destination repository name')
+        return _name(name)
+
+    def git_url(self, repo_name):
+        return f"{self.api.base_url.rstrip('/')}/{self.owner}/{_name(repo_name)}.git"
+
+    def validate_config(self, doc):
+        return _validate_document(doc, 'forgejo')
+
+    def get_repository_by_id(self, repository_id):
+        try:
+            repo = self.api.request('GET', f'/api/v1/repositories/{repository_id}')
+        except APIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(repo, dict) or type(repo.get('id')) is not int or repo['id'] != repository_id:
+            return None
+        return repo
+
+    def rename_repository(self, old_name, new_name, *, expected_id):
+        old_name = _name(old_name)
+        new_name = _name(new_name)
+        patched = self.api.request('PATCH', f'/api/v1/repos/{self.owner}/{old_name}', {'name': new_name})
+        if (
+            not isinstance(patched, dict)
+            or type(patched.get('id')) is not int
+            or patched['id'] != expected_id
+            or patched.get('name') != new_name
+            or str(patched.get('full_name', '')).lower() != f'{self.owner}/{new_name}'.lower()
+        ):
+            raise ValueError('adoption destination rename verification failed')
+        readback = self.get_repository(new_name)
+        if (
+            not isinstance(readback, dict)
+            or type(readback.get('id')) is not int
+            or readback['id'] != expected_id
+            or readback.get('name') != new_name
+            or str(readback.get('full_name', '')).lower() != f'{self.owner}/{new_name}'.lower()
+        ):
+            raise ValueError('adoption destination rename verification failed')
+        return readback
 
     def owner_identity(self):
         if self.organization:
@@ -1185,6 +1282,7 @@ def onboard_auto_discoveries(
     rule_items = _extract_rules(raw_config, validated, runner, stream=stream, emit_group_warnings=emit_group_warnings)
     profile = next(iter(raw_config['destinations']))
 
+    can_rename = callable(getattr(destination_adapter, 'rename_repository', None))
     plans = []
     for index, (raw_index, rule, raw_rule) in enumerate(rule_items, 1):
         try:
@@ -1199,6 +1297,7 @@ def onboard_auto_discoveries(
                     source_client(rule),
                     runner=runner,
                     raw_index=raw_index,
+                    can_rename=can_rename,
                 )
             )
         except Exception as exc:
@@ -1393,6 +1492,7 @@ def onboard_auto_discoveries_forgejo(
     organization=False,
     stream=None,
     emit_group_warnings=True,
+    archive_timestamp=None,
 ):
     """Run fail-closed ``auto_discoveries`` onboarding for the Forgejo runner."""
     store = CASConfigStore(cas)
@@ -1405,6 +1505,7 @@ def onboard_auto_discoveries_forgejo(
         runner='forgejo',
         stream=stream,
         emit_group_warnings=emit_group_warnings,
+        archive_timestamp=archive_timestamp,
     )
 
 
