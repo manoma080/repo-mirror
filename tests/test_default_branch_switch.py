@@ -52,6 +52,7 @@ class _Dst:
         placeholder=None,
         placeholder_reads=0,
         switch_read=_SWITCH_READ,
+        created_default=None,
     ):
         self.baseline = baseline
         self.post_push = baseline if post_push is None else post_push
@@ -62,6 +63,7 @@ class _Dst:
         self.placeholder = placeholder
         self.placeholder_reads = placeholder_reads
         self.switch_read = switch_read
+        self.created_default = created_default
         self.reads = 0
         self.pre_patch_reads = 0
         self.post_patch_reads = 0
@@ -91,6 +93,13 @@ class _Dst:
             self.patches += 1
             self.patch_payloads.append(data)
             return {}
+        if method == "POST":
+            return {
+                "id": 22,
+                "full_name": f"dest/{data['name']}",
+                "default_branch": self.created_default,
+                "description": (data or {}).get("description", ""),
+            }
         if method != "GET":
             return {}
         return {
@@ -226,6 +235,73 @@ class DefaultBranchSwitchTests(unittest.TestCase):
         dst = _Dst(baseline="main", post_push="other", post_patch="trunk")
         with self.assertRaisesRegex(RuntimeError, "destination default branch changed; refusing to switch"):
             _run(dst, initial_refs=None)
+        self.assertEqual(dst.patches, 0)
+
+    def test_created_destination_placeholder_converges_after_first_push(self):
+        """A destination created in the same run may briefly report the placeholder default."""
+        src = _Src(default_branch="master")
+        dst = _Dst(
+            created_default="main",
+            placeholder="main",
+            placeholder_reads=1,
+            post_push="master",
+            post_patch="master",
+            switch_read=1,
+        )
+        slept = []
+        _run(
+            dst,
+            ref="refs/heads/master",
+            initial_refs={"refs/heads/master": "a" * 40},
+            slept=slept.append,
+            existing_repo=None,
+            src=src,
+        )
+        default_patches = [p for p in dst.patch_payloads if "default_branch" in (p or {})]
+        self.assertEqual(default_patches, [], "placeholder converged to pushed default; nothing to patch")
+        self.assertTrue(slept, "a placeholder default should be re-read with backoff")
+
+    def test_created_destination_placeholder_that_never_converges_patches_once(self):
+        """If a created destination's placeholder stays stale, PATCH once to the pushed branch."""
+        src = _Src(default_branch="master")
+        dst = _Dst(
+            created_default="main",
+            baseline="main",
+            placeholder="main",
+            placeholder_reads=10_000,
+            post_push="main",
+            post_patch="master",
+            switch_read=1,
+        )
+        slept = []
+        _run(
+            dst,
+            ref="refs/heads/master",
+            initial_refs={"refs/heads/master": "a" * 40},
+            slept=slept.append,
+            existing_repo=None,
+            src=src,
+        )
+        default_patches = [p for p in dst.patch_payloads if "default_branch" in (p or {})]
+        self.assertEqual(default_patches, [{"default_branch": "master"}])
+        self.assertTrue(slept)
+
+    def test_created_destination_unexpected_branch_is_refused(self):
+        """A created destination reporting an unpushed non-placeholder branch must still fail."""
+        src = _Src(default_branch="master")
+        dst = _Dst(
+            created_default="main",
+            post_push="rogue",
+            switch_read=1,
+        )
+        with self.assertRaisesRegex(RuntimeError, "destination default branch changed; refusing to switch"):
+            _run(
+                dst,
+                ref="refs/heads/master",
+                initial_refs={"refs/heads/master": "a" * 40},
+                existing_repo=None,
+                src=src,
+            )
         self.assertEqual(dst.patches, 0)
 
 
