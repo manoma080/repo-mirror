@@ -1,4 +1,4 @@
-"""Recover explicit GitHub repositories deleted and recreated under a new numeric ID."""
+"""Recover explicit GitHub and Forgejo repositories deleted and recreated under a new numeric ID."""
 
 import base64
 import json
@@ -7,30 +7,21 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from repo_mirror.adhoc import parse_repo_url
-from repo_mirror.auto_discoveries_onboarding import (
-    GitHubDestinationOnboardingAdapter,
-    _confirm_github_source_deleted,
-    _utc_timestamp,
-)
+from repo_mirror.auto_discoveries_onboarding import _confirm_source_deleted, _utc_timestamp
 from repo_mirror.config_json import unique_pairs
-from repo_mirror.config_named import normalize_config
 from repo_mirror.constants import GITHUB, NAME
 from repo_mirror.git_sync import archive_name
-from repo_mirror.github_api import not_found
+from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
 from repo_mirror.graphql_api import GraphQLClient
 from repo_mirror.logging_utils import safe_label
 from repo_mirror.repository import validate_source_clone_url
-from repo_mirror.sources import check_existing, destination_name, source_api_base, source_marker
-
-_GITHUB_GIT_URL = re.compile(
-    r"https://github\.com(?::443)?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git",
-    re.IGNORECASE,
-)
+from repo_mirror.sources import source_api_base
 
 
 @dataclass(frozen=True)
@@ -39,6 +30,8 @@ class RecreateConflict:
     name: str
     pinned_id: int
     reason: str
+    source_type: str = "github"
+    base_url: str = "https://github.com"
 
 
 @dataclass(frozen=True)
@@ -48,6 +41,8 @@ class RecoveredSource:
     old_id: int
     new_id: int
     archive_name: str
+    source_type: str = "github"
+    base_url: str = "https://github.com"
 
 
 @dataclass(frozen=True)
@@ -73,9 +68,21 @@ class _Candidate:
     source_stub: dict
 
 
+def recreate_conflict_key(source_type, base_url, owner, name, pinned_id):
+    return (source_type, group_origin_key(base_url), owner.lower(), name.lower(), pinned_id)
+
+
+def recreate_conflict_map(conflicts):
+    return {
+        recreate_conflict_key(c.source_type, c.base_url, c.owner, c.name, c.pinned_id): c.reason
+        for c in conflicts
+    }
+
+
 def _sanitized_git_env():
     env = os.environ.copy()
     env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
     env.update(
         {
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -97,20 +104,48 @@ def _sanitized_git_env():
     return env
 
 
-def _is_github_git_url(url):
-    return (
-        isinstance(url, str)
-        and bool(_GITHUB_GIT_URL.fullmatch(url))
-        and all(part not in (".", "..") for part in url[:-4].split("/")[-2:])
-    )
+def _normalize_origin(url):
+    if not isinstance(url, str) or not url:
+        return None
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
+    return f"{scheme}://{netloc}"
 
 
-def _safe_credentials(token):
+def _credentials_for_url(url, git_credentials):
+    if not isinstance(git_credentials, Mapping):
+        return None
+    origin = _normalize_origin(url)
+    if origin is None:
+        return None
+    creds_map = {}
+    for raw_origin, pair in git_credentials.items():
+        norm = _normalize_origin(raw_origin)
+        if norm is not None:
+            creds_map[norm] = pair
+    pair = creds_map.get(origin)
+    if pair is None:
+        return None
+    username, token = pair
     current = token() if callable(token) else token
-    auth = base64.b64encode(("x-access-token:" + current).encode()).decode()
+    if not isinstance(current, str) or not current:
+        return None
+    auth = base64.b64encode(f"{username}:{current}".encode()).decode()
     return {
         "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_KEY_0": f"http.{origin}/.extraheader",
         "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + auth,
     }
 
@@ -146,7 +181,7 @@ def check_commit_lineage(
     dst_branch,
     src_url,
     src_branch,
-    token,
+    git_credentials=None,
     *,
     init_timeout=15,
     fetch_timeout=60,
@@ -162,7 +197,16 @@ def check_commit_lineage(
         if extra_env:
             cmd_env.update(extra_env)
         return subprocess.run(
-            ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "protocol.file.allow=never", *args],
+            [
+                "git",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-c",
+                "protocol.file.allow=never",
+                "-c",
+                "http.followRedirects=false",
+                *args,
+            ],
             env=cmd_env,
             check=True,
             capture_output=True,
@@ -184,7 +228,7 @@ def check_commit_lineage(
                     f"refs/heads/{dst_branch}:refs/lineage/dst",
                 ],
                 timeout=fetch_timeout,
-                extra_env=_safe_credentials(token) if _is_github_git_url(dst_url) else None,
+                extra_env=_credentials_for_url(dst_url, git_credentials),
             )
             run_git(
                 [
@@ -198,7 +242,7 @@ def check_commit_lineage(
                     f"refs/heads/{src_branch}:refs/lineage/src",
                 ],
                 timeout=fetch_timeout,
-                extra_env=_safe_credentials(token) if _is_github_git_url(src_url) else None,
+                extra_env=_credentials_for_url(src_url, git_credentials),
             )
             dst_count = int(
                 run_git(["-C", tmp, "rev-list", "--count", "refs/lineage/dst"], timeout=count_timeout).strip()
@@ -228,38 +272,74 @@ def _archive_name_matches(dest_name, candidate_name):
     return bool(re.fullmatch(re.escape(prefix) + r"\d{8}T\d{6}Z", candidate_name))
 
 
-def _fetch_live_metadata(github_src, candidates, use_graphql):
-    if use_graphql:
-        repos = [(c.owner, c.name) for c in candidates]
-        try:
-            return GraphQLClient(github_src).fetch_repositories_metadata(repos, allow_not_found=True)
-        except Exception as exc:
-            if isinstance(exc, HTTPError):
-                exc.close()
-            return {}
+def _candidate_key(candidate):
+    return (
+        candidate.source_stub["type"],
+        group_origin_key(candidate.source_stub["base_url"]),
+        candidate.owner.lower(),
+        candidate.name.lower(),
+    )
+
+
+def _has_token(token):
+    return callable(token) or (isinstance(token, str) and bool(token))
+
+
+def _fetch_live_metadata(source_client, candidates, use_graphql, github_metadata_token, stream):
     metadata = {}
-    for c in candidates:
-        key = (c.owner.lower(), c.name.lower())
+    github_candidates = [c for c in candidates if c.source_stub["type"] == "github"]
+    forgejo_candidates = [c for c in candidates if c.source_stub["type"] == "forgejo"]
+
+    if github_candidates:
+        if not _has_token(github_metadata_token):
+            print(
+                "source recreate recovery skipped for github sources: no GitHub token available",
+                file=stream,
+                flush=True,
+            )
+        else:
+            github_src = source_client({"type": "github", "base_url": "https://github.com"})
+            gh_origin = group_origin_key("https://github.com")
+            if use_graphql:
+                repos = [(c.owner, c.name) for c in github_candidates]
+                try:
+                    gh_meta = GraphQLClient(github_src).fetch_repositories_metadata(repos, allow_not_found=True)
+                    for (owner_l, name_l), value in gh_meta.items():
+                        metadata[("github", gh_origin, owner_l, name_l)] = value
+                except Exception as exc:
+                    if isinstance(exc, HTTPError):
+                        exc.close()
+            else:
+                for c in github_candidates:
+                    key = _candidate_key(c)
+                    if key in metadata:
+                        continue
+                    target = f"{GITHUB}/repos/{quote(c.owner, safe='')}/{quote(c.name, safe='')}"
+                    try:
+                        metadata[key] = github_src.request("GET", target)
+                    except Exception as exc:
+                        if isinstance(exc, HTTPError):
+                            exc.close()
+                        metadata[key] = None
+
+    for c in forgejo_candidates:
+        key = _candidate_key(c)
         if key in metadata:
             continue
-        target = f"{GITHUB}/repos/{quote(c.owner, safe='')}/{quote(c.name, safe='')}"
+        client = source_client(c.source_stub)
+        target = f"{source_api_base(c.source_stub)}/repos/{quote(c.owner, safe='')}/{quote(c.name, safe='')}"
         try:
-            metadata[key] = github_src.request("GET", target)
+            metadata[key] = client.request("GET", target)
         except Exception as exc:
             if isinstance(exc, HTTPError):
                 exc.close()
             metadata[key] = None
+
     return metadata
 
 
-def _lookup_archived_by_id(dst, owner, dest_name, old_dest_id, marker):
-    try:
-        repo = dst.request("GET", f"{GITHUB}/repositories/{old_dest_id}")
-    except HTTPError as exc:
-        if not_found(exc):
-            exc.close()
-            return None
-        raise
+def _lookup_archived_by_id(destination_adapter, dest_name, old_dest_id, marker):
+    repo = destination_adapter.get_repository_by_id(old_dest_id)
     if not isinstance(repo, dict) or repo.get("id") != old_dest_id:
         return None
     repo_name = repo.get("name")
@@ -267,11 +347,11 @@ def _lookup_archived_by_id(dst, owner, dest_name, old_dest_id, marker):
     if (
         not isinstance(repo_name, str)
         or not isinstance(full_name, str)
-        or full_name.lower() != f"{owner}/{repo_name}".lower()
+        or full_name.lower() != f"{destination_adapter.owner}/{repo_name}".lower()
         or not _archive_name_matches(dest_name, repo_name)
     ):
         return None
-    check_existing(repo, marker)
+    destination_adapter.check_marker(repo, marker)
     return repo
 
 
@@ -279,26 +359,30 @@ def recover_recreated_sources(
     config_bytes,
     store,
     source_client,
-    dst,
-    token,
+    destination_adapter,
+    git_credentials,
     *,
-    owner,
-    account_type="organization",
+    github_metadata_token=None,
+    profile=None,
     use_graphql=True,
     selected_urls=None,
     archive_timestamp=None,
     stream=None,
 ):
-    """Archive and re-pin explicit GitHub entries deleted and recreated with shared lineage."""
+    """Archive and re-pin explicit GitHub and Forgejo entries deleted and recreated with shared lineage."""
     if stream is None:
         stream = sys.stderr
     raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
-    normalize_config(raw_config)
-    profile = next(iter(raw_config["destinations"]))
+    destination_adapter.validate_config(raw_config)
+    profile = profile or next(iter(raw_config["destinations"]))
+    allow_forgejo_port = bool(destination_adapter.allow_forgejo_port)
 
     selected_set = None
-    if isinstance(selected_urls, str) and selected_urls.strip():
-        selected_set = {part.strip().lower() for part in selected_urls.split(",") if part.strip()}
+    if isinstance(selected_urls, str):
+        if selected_urls.strip():
+            selected_set = {part.strip().lower() for part in selected_urls.split(",") if part.strip()}
+    elif selected_urls is not None:
+        selected_set = {str(part).strip().lower() for part in selected_urls if str(part).strip()}
 
     candidates = []
     for raw_index, raw_entry in enumerate(raw_config["repositories"]):
@@ -313,9 +397,12 @@ def recover_recreated_sources(
         kind, base, src_owner, src_name = parse_repo_url(
             source_cfg["url"],
             source_type=source_cfg.get("type"),
+            allow_forgejo_port=allow_forgejo_port,
         )
         source_stub = {"type": kind, "base_url": base, "owner": src_owner}
-        if kind != "github" or source_api_base(source_stub) != GITHUB:
+        if kind not in ("github", "forgejo"):
+            continue
+        if kind == "github" and source_api_base(source_stub) != GITHUB:
             continue
         candidates.append(
             _Candidate(
@@ -331,12 +418,17 @@ def recover_recreated_sources(
     if not candidates:
         return RecreateRecoveryResult(config_bytes, (), ())
 
-    github_src = source_client({"type": "github", "base_url": "https://github.com"})
-    live_map = _fetch_live_metadata(github_src, candidates, use_graphql)
+    live_map = _fetch_live_metadata(
+        source_client,
+        candidates,
+        use_graphql,
+        github_metadata_token,
+        stream,
+    )
 
     recreated_candidates = []
     for candidate in candidates:
-        live_meta = live_map.get((candidate.owner.lower(), candidate.name.lower()))
+        live_meta = live_map.get(_candidate_key(candidate))
         if not isinstance(live_meta, dict):
             continue
         new_id = live_meta.get("id")
@@ -346,7 +438,12 @@ def recover_recreated_sources(
         if not isinstance(full_name, str) or full_name.lower() != f"{candidate.owner}/{candidate.name}".lower():
             continue
         try:
-            validate_source_clone_url(candidate.source_stub, candidate.name, live_meta)
+            validate_source_clone_url(
+                candidate.source_stub,
+                candidate.name,
+                live_meta,
+                allow_forgejo_port=allow_forgejo_port,
+            )
         except Exception:
             continue
         recreated_candidates.append((candidate, live_meta, new_id))
@@ -366,8 +463,6 @@ def recover_recreated_sources(
     if current != config_bytes:
         raise ValueError("authoritative configuration differs from checkout")
 
-    destination_adapter = GitHubDestinationOnboardingAdapter(dst, owner, account_type)
-
     recovered = []
     conflicts = []
 
@@ -378,8 +473,11 @@ def recover_recreated_sources(
         raw_index = candidate.raw_index
         raw_entry = candidate.raw_entry
         source_stub = candidate.source_stub
+        src_type = source_stub["type"]
+        src_base = source_stub["base_url"]
 
-        status, deleted_reason = _confirm_github_source_deleted(source_stub, pinned_id, github_src)
+        src_api = source_client(source_stub)
+        status, deleted_reason = _confirm_source_deleted(source_stub, pinned_id, src_api)
         if status == "alive":
             continue
         if status != "deleted":
@@ -389,6 +487,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     deleted_reason or "could not confirm upstream repository deletion",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -401,6 +501,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "recreated source with legacy binding requires manual reconciliation",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -413,13 +515,27 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "recreated source requires pinned destination id; manual re-pin required",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
 
-        source_with_mirror = {**source_stub, "mirror": mirror_cfg}
-        dest_name = destination_name(source_with_mirror, src_name)
-        marker = source_marker(source_stub, src_name)
+        try:
+            dest_name = destination_adapter.default_destination_name(source_stub, mirror_cfg, src_name)
+        except Exception:
+            conflicts.append(
+                RecreateConflict(
+                    src_owner,
+                    src_name,
+                    pinned_id,
+                    "recreated source destination identity mismatch",
+                    source_type=src_type,
+                    base_url=src_base,
+                )
+            )
+            continue
+        marker = destination_adapter.marker_for_source(source_stub, src_name)
 
         try:
             existing = destination_adapter.get_repository(dest_name)
@@ -430,6 +546,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "recreated source destination identity mismatch",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -439,7 +557,7 @@ def recover_recreated_sources(
                 not isinstance(existing, dict)
                 or type(existing.get("id")) is not int
                 or existing["id"] != old_dest_id
-                or str(existing.get("full_name", "")).lower() != f"{owner}/{dest_name}".lower()
+                or str(existing.get("full_name", "")).lower() != f"{destination_adapter.owner}/{dest_name}".lower()
             ):
                 conflicts.append(
                     RecreateConflict(
@@ -447,11 +565,13 @@ def recover_recreated_sources(
                         src_name,
                         pinned_id,
                         "recreated source destination identity mismatch",
+                        source_type=src_type,
+                        base_url=src_base,
                     )
                 )
                 continue
             try:
-                check_existing(existing, marker)
+                destination_adapter.check_marker(existing, marker)
             except Exception:
                 conflicts.append(
                     RecreateConflict(
@@ -459,6 +579,8 @@ def recover_recreated_sources(
                         src_name,
                         pinned_id,
                         "destination collision: repository has no matching source marker",
+                        source_type=src_type,
+                        base_url=src_base,
                     )
                 )
                 continue
@@ -468,7 +590,7 @@ def recover_recreated_sources(
             previous_archive = None
         else:
             try:
-                archived_repo = _lookup_archived_by_id(dst, owner, dest_name, old_dest_id, marker)
+                archived_repo = _lookup_archived_by_id(destination_adapter, dest_name, old_dest_id, marker)
             except Exception:
                 archived_repo = None
             if archived_repo is None:
@@ -478,6 +600,8 @@ def recover_recreated_sources(
                         src_name,
                         pinned_id,
                         "recreated source destination missing; manual re-pin required",
+                        source_type=src_type,
+                        base_url=src_base,
                     )
                 )
                 continue
@@ -486,15 +610,15 @@ def recover_recreated_sources(
             needs_rename = False
             previous_archive = archived_repo["name"]
 
-        dst_git_url = f"https://github.com/{owner}/{lineage_repo_name}.git"
-        src_git_url = f"https://github.com/{src_owner}/{src_name}.git"
+        dst_git_url = destination_adapter.git_url(lineage_repo_name)
+        src_git_url = f"{src_base.rstrip('/')}/{src_owner}/{src_name}.git"
         try:
             lineage = check_commit_lineage(
                 dst_git_url,
                 lineage_dest_default,
                 src_git_url,
                 live_meta.get("default_branch"),
-                token,
+                git_credentials,
             )
         except Exception:
             lineage = LineageCheckResult(False, "recreated source lineage check failed; manual re-pin required")
@@ -505,6 +629,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     lineage.reason or "recreated source lineage check failed; manual re-pin required",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -518,6 +644,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "recreated source publication failed; archived destination left in place; reconcile manually",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -528,6 +656,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "authoritative configuration differs from checkout",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -543,6 +673,8 @@ def recover_recreated_sources(
                             src_name,
                             pinned_id,
                             "recreated source archive name already exists",
+                            source_type=src_type,
+                            base_url=src_base,
                         )
                     )
                     continue
@@ -553,6 +685,8 @@ def recover_recreated_sources(
                         src_name,
                         pinned_id,
                         "recreated source destination rename verification failed",
+                        source_type=src_type,
+                        base_url=src_base,
                     )
                 )
                 continue
@@ -565,6 +699,8 @@ def recover_recreated_sources(
                         src_name,
                         pinned_id,
                         "recreated source destination rename verification failed",
+                        source_type=src_type,
+                        base_url=src_base,
                     )
                 )
                 continue
@@ -588,7 +724,7 @@ def recover_recreated_sources(
                 raise ValueError("authoritative configuration differs from checkout")
             entry["source"]["id"] = new_id
             entry["mirrors"][profile]["id"] = new_dest_id
-            normalize_config(doc)
+            destination_adapter.validate_config(doc)
             after = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
             resolved_store.publish(sha, after)
             observed, _ = resolved_store.read()
@@ -601,6 +737,8 @@ def recover_recreated_sources(
                     src_name,
                     pinned_id,
                     "recreated source publication failed; archived destination left in place; reconcile manually",
+                    source_type=src_type,
+                    base_url=src_base,
                 )
             )
             continue
@@ -611,6 +749,16 @@ def recover_recreated_sources(
             file=stream,
             flush=True,
         )
-        recovered.append(RecoveredSource(src_owner, src_name, pinned_id, new_id, archived_name))
+        recovered.append(
+            RecoveredSource(
+                src_owner,
+                src_name,
+                pinned_id,
+                new_id,
+                archived_name,
+                source_type=src_type,
+                base_url=src_base,
+            )
+        )
 
     return RecreateRecoveryResult(config_bytes, tuple(recovered), tuple(conflicts))

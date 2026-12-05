@@ -98,6 +98,13 @@ class FakeForgejoAPI:
         self.control_files = dict(control_files or {})
         self.cas_conflict_next = False
         self.replace_puts = 0
+        self.base_url = 'http://127.0.0.1:3000'
+        self.fail_on_rename = None
+        self.rename_readback_override = None
+        self._renamed_names = set()
+
+    def token(self):
+        return 'forgejo-test-token'
 
     def request(self, method, path, payload=None, *, token=None):
         self.calls.append((method, path, copy.deepcopy(payload)))
@@ -138,6 +145,12 @@ class FakeForgejoAPI:
                     self.control_files[rel] = base64.b64decode(payload['content'].encode('ascii'))
                     return {'content': {'sha': blob_sha(self.control_files[rel])}}
 
+        if method == 'GET' and path.startswith('/api/v1/repositories/'):
+            repo_id = int(path.rsplit('/', 1)[-1])
+            for repo in self.repos.values():
+                if repo.get('id') == repo_id:
+                    return dict(repo)
+            raise APIError(404)
         if method == 'GET' and path == '/api/v1/user':
             return {'login': self.owner}
         prefix = f'/api/v1/repos/{self.owner}/'
@@ -149,7 +162,23 @@ class FakeForgejoAPI:
             out = dict(repo)
             if self.readback_has_actions is not None:
                 out['has_actions'] = self.readback_has_actions
+            if self.rename_readback_override is not None and name.lower() in self._renamed_names:
+                out.update(self.rename_readback_override)
             return out
+        if path.startswith(prefix) and method == 'PATCH':
+            old_name = path[len(prefix):]
+            if self.fail_on_rename is not None and old_name == self.fail_on_rename:
+                raise APIError(500)
+            repo = self.repos.pop(old_name.lower(), None)
+            if repo is None:
+                raise APIError(404)
+            new_name = payload['name']
+            updated = dict(repo)
+            updated['name'] = new_name
+            updated['full_name'] = f'{self.owner}/{new_name}'
+            self.repos[new_name.lower()] = updated
+            self._renamed_names.add(new_name.lower())
+            return dict(updated)
         if method == 'POST' and path in ('/api/v1/user/repos', f'/api/v1/orgs/{self.owner}/repos'):
             name = payload['name']
             if self.fail_on_create is not None and name == self.fail_on_create:
@@ -908,7 +937,10 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
             },
         )
         src = FakeSourceAPI(
-            routes={'https://api.github.com/users/example-owner': {'id': 42, 'login': 'example-owner', 'type': 'User'}},
+            routes={
+                'https://api.github.com/users/example-owner': {'id': 42, 'login': 'example-owner', 'type': 'User'},
+                'https://api.github.com/repositories/1470348900': {'id': 1470348900, 'full_name': 'example-owner/example-app'},
+            },
             pages_routes={
                 'https://api.github.com/users/example-owner/repos?type=owner': [
                     {
@@ -991,6 +1023,213 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
                 'auto_discovery 1/1 (example-owner): OK discovered=2 inducted=0 excluded=0 tracked=1 conflicts=1',
                 out,
             )
+
+    def test_forgejo_adapter_rename_repository_verifies_patch_and_readback(self):
+        from repo_mirror.auto_discoveries_onboarding import ForgejoDestinationOnboardingAdapter
+
+        api = FakeForgejoAPI(
+            owner='dest',
+            existing={
+                'old-repo': {
+                    'id': 7001,
+                    'name': 'old-repo',
+                    'full_name': 'dest/old-repo',
+                    'private': True,
+                    'description': 'repo-mirror-source: github.com/alice/demo',
+                }
+            },
+        )
+        adapter = ForgejoDestinationOnboardingAdapter(api, 'dest')
+        renamed = adapter.rename_repository('old-repo', 'old-repo-wipe-20261205T010203Z', expected_id=7001)
+        self.assertEqual(renamed['id'], 7001)
+        self.assertEqual(renamed['name'], 'old-repo-wipe-20261205T010203Z')
+        self.assertIn('old-repo-wipe-20261205t010203z', api.repos)
+
+        api.rename_readback_override = {'full_name': 'other/wrong'}
+        with self.assertRaisesRegex(ValueError, 'adoption destination rename verification failed'):
+            adapter.rename_repository('old-repo-wipe-20261205T010203Z', 'new-repo', expected_id=7001)
+
+    def test_forgejo_adoption_github_and_forgejo_rules_and_excludes_gitlab_and_groups(self):
+        from repo_mirror.auto_discoveries_onboarding import onboard_auto_discoveries_forgejo
+
+        doc = _base_doc(
+            [
+                {'url': 'https://github.com/Alice', 'id': 10},
+                {'url': 'https://codeberg.org/Bob', 'id': 20},
+                {'url': 'https://gitlab.com/Team', 'id': 30},
+            ],
+            [
+                {
+                    'source': {'url': 'https://github.com/Alice/gh-app', 'id': 101},
+                    'mirrors': {'forgejo-home': {'name': 'mirror-Alice-gh-app', 'id': 7001}},
+                    'discovered_by': 'https://github.com/Alice',
+                },
+                {
+                    'source': {'type': 'forgejo', 'url': 'https://codeberg.org/Bob/fj-app', 'id': 102},
+                    'mirrors': {'forgejo-home': {'name': 'mirror-Bob-fj-app', 'id': 7002}},
+                    'discovered_by': 'https://codeberg.org/Bob',
+                },
+                {
+                    'source': {'type': 'gitlab', 'url': 'https://gitlab.com/Team/gl-app', 'id': 103},
+                    'mirrors': {'forgejo-home': {'name': 'mirror-Team-gl-app', 'id': 7003}},
+                    'discovered_by': 'https://gitlab.com/Team',
+                },
+            ],
+        )
+        raw = _encode(doc)
+        api = FakeForgejoAPI(
+            owner='dest',
+            existing={
+                'mirror-alice-gh-app': {
+                    'id': 7001,
+                    'name': 'mirror-Alice-gh-app',
+                    'full_name': 'dest/mirror-Alice-gh-app',
+                    'private': True,
+                    'description': 'repo-mirror-source: github.com/Alice/gh-app',
+                },
+                'mirror-bob-fj-app': {
+                    'id': 7002,
+                    'name': 'mirror-Bob-fj-app',
+                    'full_name': 'dest/mirror-Bob-fj-app',
+                    'private': True,
+                    'description': 'repo-mirror-source: codeberg.org/Bob/fj-app',
+                },
+                'mirror-team-gl-app': {
+                    'id': 7003,
+                    'name': 'mirror-Team-gl-app',
+                    'full_name': 'dest/mirror-Team-gl-app',
+                    'private': True,
+                    'description': 'repo-mirror-source: gitlab.com/Team/gl-app',
+                },
+            },
+            control_repo='dest/control',
+            control_files={'config.json': raw},
+        )
+        src = FakeSourceAPI(
+            routes={
+                'https://api.github.com/users/Alice': {'id': 10, 'login': 'Alice', 'type': 'User'},
+                'https://codeberg.org/api/v1/orgs/Bob': {'id': 20, 'username': 'Bob'},
+                'https://gitlab.com/api/v4/groups/Team': {'id': 30, 'full_path': 'Team', 'visibility': 'public'},
+            },
+            pages_routes={
+                'https://api.github.com/users/Alice/repos?type=owner': [
+                    {'id': 201, 'name': 'gh-app', 'full_name': 'Alice/gh-app', 'clone_url': 'https://github.com/Alice/gh-app.git', 'private': False},
+                ],
+                'https://codeberg.org/api/v1/orgs/Bob/repos': [
+                    {'id': 202, 'name': 'fj-app', 'full_name': 'Bob/fj-app', 'clone_url': 'https://codeberg.org/Bob/fj-app.git', 'private': False},
+                ],
+                'https://gitlab.com/api/v4/groups/Team/projects?include_subgroups=false&with_shared=false': [
+                    {'id': 203, 'path': 'gl-app', 'path_with_namespace': 'Team/gl-app', 'http_url_to_repo': 'https://gitlab.com/Team/gl-app.git', 'visibility': 'public'},
+                ],
+            },
+        )
+        from repo_mirror.forgejo_control_config import ForgejoFile
+        cas = ForgejoFile(api, 'dest', 'control', 'config.json', expected_id=99)
+        result = onboard_auto_discoveries_forgejo(
+            raw,
+            cas,
+            lambda _r: src,
+            api,
+            owner='dest',
+            stream=io.StringIO(),
+            archive_timestamp='20261205T010203Z',
+        )
+        self.assertEqual(result.adopted_total, 2)
+        self.assertEqual(len(result.conflicts), 1)
+        self.assertEqual(result.conflicts[0].source_type, 'gitlab')
+        self.assertIn('mirror-alice-gh-app-wipe-20261205t010203z', api.repos)
+        self.assertIn('mirror-bob-fj-app-wipe-20261205t010203z', api.repos)
+
+    def test_forgejo_scheduler_no_authority_fails_closed(self):
+        doc = {
+            'destinations': {'forgejo-home': {}},
+            'repositories': [
+                {'source': {'type': 'forgejo', 'url': 'https://codeberg.org/alice/demo', 'id': 101}, 'mirrors': {'forgejo-home': {'id': 7001}}},
+            ],
+        }
+        raw = _encode(doc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'manifest').write_bytes(raw)
+            (root / 'secret').write_text('x' * 32)
+            (root / 'secret').chmod(0o600)
+            (root / 'token').write_text('forgejo-token')
+            (root / 'token').chmod(0o600)
+            (root / 'journal').mkdir(mode=0o700)
+            with (
+                patch('repo_mirror.forgejo_schedule._build_auto_discovery_source_client', side_effect=AssertionError('unused')),
+                patch('repo_mirror.forgejo_schedule.subprocess.Popen', return_value=Mock(poll=lambda: 0, pid=999999999, wait=lambda: 0)),
+                redirect_stdout(io.StringIO()),
+            ):
+                status = forgejo_schedule.main(
+                    [
+                        'run',
+                        '--manifest', str(root / 'manifest'),
+                        '--token-file', str(root / 'token'),
+                        '--timestamp-secret-file', str(root / 'secret'),
+                        '--journal-dir', str(root / 'journal'),
+                        '--owner', 'dest',
+                        '--lock', str(root / 'lock'),
+                        '--installation', '123456',
+                        '--helper', str(root / 'helper.py'),
+                    ]
+                )
+            self.assertEqual(status, 0)
+
+    def test_forgejo_scheduler_no_github_token_skips_github_recreate_sweep(self):
+        doc = {
+            'graphql': False,
+            'destinations': {'forgejo-home': {}},
+            'repositories': [
+                {'source': {'url': 'https://github.com/alice/demo', 'id': 101}, 'mirrors': {'forgejo-home': {'id': 7001}}},
+            ],
+        }
+        raw = _encode(doc)
+        api = FakeForgejoAPI(
+            owner='dest',
+            control_repo='dest/control',
+            control_files={
+                'config.json': raw,
+                'migrations.json': b'{"version": 1, "migrations": {}, "signatures": {}}',
+                'failures.json': b'{"version": 1, "journals": {}}\n',
+            },
+        )
+        src = FakeSourceAPI()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'manifest').write_bytes(raw)
+            (root / 'secret').write_text('x' * 32)
+            (root / 'secret').chmod(0o600)
+            (root / 'token').write_text('forgejo-token')
+            (root / 'token').chmod(0o600)
+            (root / 'journal').mkdir(mode=0o700)
+            stdout = io.StringIO()
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch('repo_mirror.forgejo_control_config.ForgejoControlAPI', return_value=api),
+                patch('repo_mirror.forgejo_schedule._build_auto_discovery_source_client', return_value=lambda _: src),
+                patch('repo_mirror.forgejo_schedule.subprocess.Popen', return_value=Mock(poll=lambda: 0, pid=999999999, wait=lambda: 0)),
+                redirect_stdout(stdout),
+            ):
+                status = forgejo_schedule.main(
+                    [
+                        'run',
+                        '--manifest', str(root / 'manifest'),
+                        '--token-file', str(root / 'token'),
+                        '--timestamp-secret-file', str(root / 'secret'),
+                        '--journal-dir', str(root / 'journal'),
+                        '--owner', 'dest',
+                        '--lock', str(root / 'lock'),
+                        '--installation', '123456',
+                        '--helper', str(root / 'helper.py'),
+                        '--forgejo-config-repo', 'dest/control',
+                        '--forgejo-config-id', '99',
+                    ]
+                )
+            self.assertEqual(status, 0, stdout.getvalue())
+            self.assertEqual(src.requests, [])
+            self.assertEqual(api.replace_puts, 0)
+            self.assertIn('source recreate recovery skipped for github sources: no GitHub token available', stdout.getvalue())
 
 
 if __name__ == '__main__':

@@ -315,7 +315,7 @@ def select_existing_releases(releases, destination, failed_tags, marker=None, ta
     return selected
 
 
-def validate_source_clone_url(source, name, metadata):
+def validate_source_clone_url(source, name, metadata, *, allow_forgejo_port=False):
     """Validate that metadata points to the configured source identity."""
     clone_url = metadata.get("clone_url") if isinstance(metadata, dict) else None
     base_url = source["base_url"]
@@ -334,19 +334,27 @@ def validate_source_clone_url(source, name, metadata):
         if source["type"] == "github"
         else parsed.path == expected_path
     )
+    forgejo_port_ok = (
+        allow_forgejo_port
+        and source["type"] == "forgejo"
+        and base.port is not None
+        and parsed.port is not None
+        and base.port == parsed.port
+        and parsed.port > 0
+    )
     if (
         base.scheme != "https"
         or not base.hostname
         or base.username is not None
         or base.password is not None
-        or base.port not in (None, 443)
+        or (not forgejo_port_ok and base.port not in (None, 443))
         or parsed.scheme != "https"
         or parsed.hostname != allowed_host
         or base.params
         or parsed.params
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
+        or (not forgejo_port_ok and parsed.port not in (None, 443))
         or any(c in base_url or c in clone_url for c in ("?", "#", "\\", "\n", "\r", "\t"))
         or any(not segment or segment in (".", "..") or "%" in segment for segment in segments)
         or any(not NAME.fullmatch(part) or part in (".", "..")
