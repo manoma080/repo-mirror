@@ -20,7 +20,7 @@ Once onboarded, each discovered repository is an ordinary pinned `repositories[]
 
 Allowed top-level keys in a named configuration are:
 
-- `destinations` (required, exactly one profile)
+- `destinations` (required, one or more profiles; `default_destination` required when more than one is declared)
 - `repositories` (required array)
 - `host_concurrency_limits` (optional object)
 - `auto_discoveries` (optional array of rule objects)

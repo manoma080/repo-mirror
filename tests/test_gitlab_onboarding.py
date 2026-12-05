@@ -26,7 +26,7 @@ class GitLabOnboardingTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, '-m', 'repo_mirror.adhoc', '--config', str(path),
                                          '--urls', URL, '--auto-pin'], env=env, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('mirrorbot app credentials required', result.stderr)
+                self.assertIn('source GitHub App credentials required', result.stderr)
                 self.assertEqual(json.loads(path.read_text()), cfg)
 
     def test_named_self_hosted_gitlab_auto_pin_preserves_source_type(self):

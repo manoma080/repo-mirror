@@ -1,5 +1,6 @@
 """Bind the manual Forgejo planner to the authoritative GitHub config."""
 import json
+import os
 from urllib.parse import quote
 
 from repo_mirror.config_json import unique_pairs
@@ -90,11 +91,25 @@ def prepare(args, secret, manifest_bytes, inputs):
 
     def prepare_destination(source, mirror, *, create):
         tx = authority()
-        destination = ForgejoDestination(tx.destination.api, args.owner, organization=args.organization)
+        api = tx.destination.api
+        if isinstance(manifest, dict):
+            from repo_mirror.authentications import resolve_destination_credentials, select_destination
+            dest_name = select_destination(manifest, selected_dest)
+            dest_creds = resolve_destination_credentials(manifest, dest_name)
+            if dest_creds is not None:
+                api.token = lambda _t=dest_creds['token']: _t
+        destination = ForgejoDestination(api, args.owner, organization=args.organization)
         return prepare_target(destination, source, mirror, parse_source, create=create)
 
+    selected_dest = (
+        getattr(args, 'destination', None)
+        or os.environ.get('MIRROR_DESTINATION')
+        or (inputs.get('destination') if isinstance(inputs, dict) and isinstance(inputs.get('destination'), str) else None)
+        or None
+    )
     candidate, runtime, selected = plan_dispatch(manifest, inputs, owner=args.owner, port=args.port,
-                                                source_lookup=source_lookup, prepare_destination=prepare_destination)
+                                                source_lookup=source_lookup, prepare_destination=prepare_destination,
+                                                selected_destination=selected_dest)
     if candidate is None or candidate == manifest:
         if transaction is not None and transaction.cas.read() != manifest_bytes:
             raise ValueError('configuration changed')

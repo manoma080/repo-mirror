@@ -78,7 +78,17 @@ class WorkflowPinWiringTests(unittest.TestCase):
         script = '\n'.join(line[10:] for line in script.splitlines())
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            config = {'destinations': {'d': {'type': 'github', 'url': 'https://github.com', 'owner': 'bot', 'auth': 'mirrorbot'}}, 'repositories': []}
+            config = {
+                'authentications': {
+                    'mirrorbot': {
+                        'type': 'github-app',
+                        'app_id': {'from_env': 'MIRROR_APP_ID'},
+                        'private_key': {'from_env': 'MIRROR_APP_PRIVATE_KEY'},
+                    }
+                },
+                'destinations': {'d': {'type': 'github', 'url': 'https://github.com', 'owner': 'bot', 'auth': 'mirrorbot'}},
+                'repositories': [],
+            }
             (root / 'config.json').write_text(json.dumps(config))
             (root / 'git').write_text('#!/bin/bash\nif [[ "$1" == rev-parse ]]; then echo abc123; fi\nexit 0\n')
             (root / 'git').chmod(0o755)

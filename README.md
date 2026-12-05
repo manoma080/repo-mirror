@@ -59,21 +59,32 @@ exec /path/to/python3 /path/to/forgejo-launcher/auto_update.py \
 
 ## Configuration reference
 
-Both runners use the named JSON format with `destinations` and `repositories`, plus optional `auto_discoveries`, `host_concurrency_limits`, and `wipe_detection` (Forgejo also still accepts deprecated `groups` and legacy flat URL arrays).
+Both runners use the named JSON format with `destinations` and `repositories`, plus optional `authentications`, `default_destination`, `auto_discoveries`, `host_concurrency_limits`, and `wipe_detection` (Forgejo also still accepts deprecated `groups` and legacy flat URL arrays).
 Legacy `sources` and `destination_account_type` keys are rejected.
 The GitHub runner reads `config.json` from `<owner>/repo-mirror-config`; the Forgejo scheduler reads `config-forgejo.json` (with `--config-repo`) or `config.json` (with `--forgejo-config-repo`).
 
-### `destinations`
+### `authentications` and `destinations`
 
-Declare exactly one destination profile.
-Use an explicit profile (`type`, `url`, `owner`, `auth`) for a personal account, or `{"account_type": "personal"}` / `{"account_type": "organization"}` (Forgejo also accepts `{}`).
+`authentications` is an optional top-level map of named destination credential providers (`github-app` with `app_id` and `private_key`, or `forgejo-token` with `token`). Each secret field takes `{"from_env": "NAME"}` or `{"from_file": "/abs/path"}` (owner-only regular file, not a symlink, mode `0600`). Secret files are read at use time, never cached into the config, and `from_file` grants no path outside what the service user can already read. Source credentials are deliberately not config-declared so a config can never redirect them.
+
+`destinations` may declare one or more destination profiles; when more than one is declared, `default_destination` is required (and can be overridden per run with `MIRROR_DESTINATION` or `--destination NAME`). Each run processes one selected destination.
+Use an explicit profile (`type`, `url`, `owner`, `auth` referencing a matching entry in `authentications`) for a personal account, or `{"account_type": "personal"}` / `{"account_type": "organization"}` (Forgejo also accepts `{}`) without `authentications` to use ambient credentials.
 Because explicit profiles always select `"personal"`, organization destinations on GitHub (`MIRROR_ACCOUNT_TYPE=organization`) must use `{"account_type": "organization"}`.
-The neutral `"auth": "mirrorbot"` alias tells the GitHub runner to require your GitHub App credentials and reject a static `GH_TOKEN`; `"auth": "forgejo-home"` refers to the Forgejo `--token-file`.
 
-Minimal valid starter `config.json` for a GitHub source into a personal GitHub mirror account (replace `"destinations"` with `{"github": {"account_type": "organization"}}` for an organization):
+Mixed-provider runners (such as running the GitHub runner against a Forgejo destination) are a known gap and are not supported; this limitation is subject to change in a future release.
+
+Minimal valid starter `config.json` for a GitHub source into a personal GitHub mirror account (replace `"destinations"` with `{"github": {"account_type": "organization"}}` and omit `"authentications"` for an organization):
 
 ```json
 {
+  "authentications": {
+    "mirrorbot": {
+      "type": "github-app",
+      "app_id": {"from_env": "MIRROR_APP_ID"},
+      "private_key": {"from_env": "MIRROR_APP_PRIVATE_KEY"}
+    }
+  },
+  "default_destination": "github",
   "destinations": {
     "github": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"}
   },
@@ -95,6 +106,13 @@ Set `"ignore_releases": true` on a mirror entry to copy branches and tags only.
 <!-- gitlab-example: github-project -->
 ```json
 {
+  "authentications": {
+    "mirrorbot": {
+      "type": "github-app",
+      "app_id": {"from_env": "MIRROR_APP_ID"},
+      "private_key": {"from_env": "MIRROR_APP_PRIVATE_KEY"}
+    }
+  },
   "destinations": {"github": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"}},
   "repositories": [
     {"source": {"type": "gitlab", "url": "https://gitlab.com/team/sub/project", "id": 42},
@@ -125,6 +143,13 @@ Pre-existing unpinned destinations are never adopted; use `exclude` to skip repo
 <!-- gitlab-example: github-group -->
 ```json
 {
+  "authentications": {
+    "mirrorbot": {
+      "type": "github-app",
+      "app_id": {"from_env": "MIRROR_APP_ID"},
+      "private_key": {"from_env": "MIRROR_APP_PRIVATE_KEY"}
+    }
+  },
   "destinations": {"github": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"}},
   "repositories": [],
   "auto_discoveries": [

@@ -6,7 +6,7 @@ from repo_mirror.forgejo_git import APIError
 class GroupOnboardingTests(unittest.TestCase):
     def test_launcher_accepts_group_only_manifest(self):
         from scheduler.auto_update import valid_manifest
-        cfg = {'destinations': {'forgejo-home': {}}, 'repositories': [], 'groups': [
+        cfg = {'destinations': {'forgejo-labadmin': {}}, 'repositories': [], 'groups': [
             {'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}]}
         self.assertTrue(valid_manifest(cfg))
         cfg['groups'][0]['id'] = True
@@ -16,7 +16,7 @@ class GroupOnboardingTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from repo_mirror.forgejo_schedule import main
-        cfg = {'destinations': {'forgejo-home': {}}, 'repositories': [], 'groups': [
+        cfg = {'destinations': {'forgejo-labadmin': {}}, 'repositories': [], 'groups': [
             {'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -31,10 +31,10 @@ class GroupOnboardingTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from repo_mirror.forgejo_schedule import main
-        cfg = {'destinations': {'forgejo-home': {}}, 'repositories': [], 'groups': [
+        cfg = {'destinations': {'forgejo-labadmin': {}}, 'repositories': [], 'groups': [
             {'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team', 'id': 7, 'repos': 'all'}]}
         entry = {'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/p', 'id': 42},
-                 'mirrors': {'forgejo-home': {'name': 'gitlab-p', 'id': 9}}}
+                 'mirrors': {'forgejo-labadmin': {'name': 'gitlab-p', 'id': 9}}}
         published = json.dumps({**cfg, 'repositories': [entry]}).encode()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -73,7 +73,7 @@ class GroupOnboardingTests(unittest.TestCase):
     def test_publish_then_repeat_without_creating(self):
         from repo_mirror.gitlab_onboarding_forgejo import onboard
         group = {'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}
-        doc = {'destinations': {'forgejo-home': {}}, 'repositories': [], 'groups': [group]}
+        doc = {'destinations': {'forgejo-labadmin': {}}, 'repositories': [], 'groups': [group]}
         before = json.dumps(doc).encode()
         class Source:
             def request(self, method, url):
@@ -105,7 +105,7 @@ class GroupOnboardingTests(unittest.TestCase):
         result = onboard(before, Source(), dst, cas, 'local', project_factory=Project)
         entry = json.loads(result)['repositories'][0]
         self.assertEqual(entry['source']['id'], 42)
-        self.assertEqual(entry['mirrors']['forgejo-home']['id'], 9)
+        self.assertEqual(entry['mirrors']['forgejo-labadmin']['id'], 9)
         self.assertEqual(result, cas.read())
         self.assertEqual(onboard(result, Source(), dst, cas, 'local', project_factory=Project), result)
         self.assertEqual(len(dst.repos), 1)
@@ -128,7 +128,7 @@ class GroupOnboardingTests(unittest.TestCase):
     def test_noop_rechecks_authority_after_discovery(self):
         from repo_mirror.gitlab_onboarding_forgejo import onboard
         group = {'type':'gitlab','base_url':'https://gitlab.com','owner':'team','id':7,'repos':'all'}
-        doc = json.dumps({'destinations':{'forgejo-home':{}},'repositories':[],'groups':[group]}).encode()
+        doc = json.dumps({'destinations':{'forgejo-labadmin':{}},'repositories':[],'groups':[group]}).encode()
         class CAS:
             calls = 0
             def read(self):
@@ -161,9 +161,9 @@ class GroupOnboardingTests(unittest.TestCase):
         from repo_mirror.forgejo_schedule import main
         group = {'type':'gitlab','base_url':'https://gitlab.com','owner':'team','id':7,'repos':'all'}
         name = 'gitlab-' + hashlib.sha256(b'https://gitlab.com\0' + b'7\0' + b'42').hexdigest()[:24]
-        removed = {'source':{'type':'gitlab','url':'https://gitlab.com/team/gone','id':42},'mirrors':{'forgejo-home':{'name':name,'id':9}}}
-        explicit = {'source':{'url':'https://github.com/owner/keep'},'mirrors':{'forgejo-home':{}}}
-        cfg = {'destinations':{'forgejo-home':{}},'repositories':[removed,explicit],'groups':[group]}
+        removed = {'source':{'type':'gitlab','url':'https://gitlab.com/team/gone','id':42},'mirrors':{'forgejo-labadmin':{'name':name,'id':9}}}
+        explicit = {'source':{'url':'https://github.com/owner/keep'},'mirrors':{'forgejo-labadmin':{}}}
+        cfg = {'destinations':{'forgejo-labadmin':{}},'repositories':[removed,explicit],'groups':[group]}
         doc = json.dumps(cfg).encode()
         class Source:
             def request(self, method, url): return {'id':7,'visibility':'public','full_path':'team'}
@@ -197,7 +197,7 @@ class GroupOnboardingTests(unittest.TestCase):
         from scheduler import auto_update
         from repo_mirror.forgejo_schedule import main as schedule
         group = {'type':'gitlab','base_url':'https://gitlab.com','owner':'team','id':7,'repos':'all'}
-        doc = json.dumps({'destinations':{'forgejo-home':{}},'repositories':[],'groups':[group]}).encode()
+        doc = json.dumps({'destinations':{'forgejo-labadmin':{}},'repositories':[],'groups':[group]}).encode()
         class Source:
             def request(self, method, url): return {'id':7,'visibility':'public','full_path':'team'}
             def pages(self, url): return []
@@ -237,8 +237,8 @@ class GroupOnboardingTests(unittest.TestCase):
         from unittest.mock import patch
         from repo_mirror.forgejo_schedule import main
         entry = {'source':{'type':'gitlab','url':'https://gitlab.com/team/gone','id':42},
-                 'mirrors':{'forgejo-home':{'name':'gitlab-3cc78bced3ec5ce37b80b6c2','id':9}}}
-        doc = json.dumps({'destinations':{'forgejo-home':{}},'repositories':[entry]}).encode()
+                 'mirrors':{'forgejo-labadmin':{'name':'gitlab-3cc78bced3ec5ce37b80b6c2','id':9}}}
+        doc = json.dumps({'destinations':{'forgejo-labadmin':{}},'repositories':[entry]}).encode()
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); (root/'manifest').write_bytes(doc); (root/'secret').write_text('x'*32)
             (root/'secret').chmod(0o600); (root/'journal').mkdir(mode=0o700)

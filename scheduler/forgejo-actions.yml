@@ -44,6 +44,11 @@ on:
           - 'true'
           - 'false'
         default: keep
+      input_07_destination:
+        description: 'Optional destination profile name (blank uses default_destination)'
+        required: false
+        type: string
+        default: ''
 concurrency:
   group: local-forgejo-mirror
   cancel-in-progress: false
@@ -61,12 +66,13 @@ jobs:
           DESTINATION: ${{ inputs.input_03_destination_name }}
           VISIBILITY: ${{ inputs.input_04_visibility }}
           IGNORE_RELEASES: ${{ inputs.input_06_ignore_releases }}
+          DESTINATION_PROFILE: ${{ inputs.input_07_destination }}
         run: |
           set -eu
           unset FORGEJO_MANUAL_INPUTS
           if [ "$EVENT" = workflow_dispatch ]; then
-            FORGEJO_MANUAL_INPUTS=$(python3 -c 'import json,os; e=os.environ; print(json.dumps(dict(source_urls=e["SOURCE_URLS"], add_to_config=e["ADD"].lower()=="true", remove_from_config=e["REMOVE"].lower()=="true", destination_name=e["DESTINATION"], visibility=e["VISIBILITY"] or "unchanged", ignore_releases=e["IGNORE_RELEASES"] or "keep")))')
+            FORGEJO_MANUAL_INPUTS=$(python3 -c 'import json,os; e=os.environ; print(json.dumps(dict(source_urls=e["SOURCE_URLS"], add_to_config=e["ADD"].lower()=="true", remove_from_config=e["REMOVE"].lower()=="true", destination_name=e["DESTINATION"], visibility=e["VISIBILITY"] or "unchanged", ignore_releases=e["IGNORE_RELEASES"] or "keep", destination=e["DESTINATION_PROFILE"])))')
             export FORGEJO_MANUAL_INPUTS
           fi
-          unset SOURCE_URLS ADD REMOVE DESTINATION VISIBILITY IGNORE_RELEASES
+          unset SOURCE_URLS ADD REMOVE DESTINATION VISIBILITY IGNORE_RELEASES DESTINATION_PROFILE
           exec @LAUNCHER_WRAPPER@ mirror

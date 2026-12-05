@@ -72,9 +72,10 @@ class ConfigSurfaceTests(unittest.TestCase):
 
     def forgejo_config(self, block):
         return {
-            'destinations': {'forgejo-home': {'type': 'forgejo', 'url': 'http://127.0.0.1:3300',
-                                              'owner': 'labadmin', 'auth': 'forgejo-home'}},
-            'repositories': [{'source': {'url': URL}, 'mirrors': {'forgejo-home': {'name': 'dest'}}}],
+            'authentications': {'forgejo-labadmin': {'type': 'forgejo-token', 'token': {'from_env': 'FORGEJO_TOKEN'}}},
+            'destinations': {'forgejo-labadmin': {'type': 'forgejo', 'url': 'http://127.0.0.1:3300',
+                                              'owner': 'labadmin', 'auth': 'forgejo-labadmin'}},
+            'repositories': [{'source': {'url': URL}, 'mirrors': {'forgejo-labadmin': {'name': 'dest'}}}],
             CONFIG_KEY: block,
         }
 

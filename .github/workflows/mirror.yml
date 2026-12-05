@@ -43,6 +43,11 @@ on:
           - 'true'
           - 'false'
         default: keep
+      destination:
+        description: 'Optional destination profile name (blank uses default_destination)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -115,6 +120,7 @@ jobs:
         env:
           REQUESTED_SOURCE_URLS: ${{ inputs.source_urls }}
           REQUESTED_DESTINATION: ${{ inputs.destination_name }}
+          MIRROR_DESTINATION: ${{ inputs.destination }}
           REQUESTED_VISIBILITY: ${{ inputs.visibility }}
           REQUESTED_IGNORE_RELEASES: ${{ inputs.ignore_releases || 'keep' }}
           REMOVE: ${{ inputs.remove_from_config }}
@@ -130,6 +136,7 @@ jobs:
           git check-ref-format "refs/heads/$DEFAULT_BRANCH"
           test ! -L "$MIRROR_CONFIG_DIR/config.json"
           args=(--config "$MIRROR_CONFIG_DIR/config.json" --urls "$REQUESTED_SOURCE_URLS" --destination "$REQUESTED_DESTINATION" --visibility "$REQUESTED_VISIBILITY" --ignore-releases "$REQUESTED_IGNORE_RELEASES")
+          if [[ -n "${MIRROR_DESTINATION:-}" ]]; then args+=(--destination-profile "$MIRROR_DESTINATION"); fi
           if [[ "$REMOVE" == true ]]; then args+=(--remove); else args+=(--auto-pin); fi
           python -m repo_mirror.adhoc "${args[@]}"
           if git -C "$MIRROR_CONFIG_DIR" diff --quiet -- config.json; then
@@ -230,6 +237,7 @@ jobs:
         id: mirror-run
         env:
           DESTINATION_OWNER: ${{ vars.MIRROR_OWNER }}
+          MIRROR_DESTINATION: ${{ inputs.destination }}
           MIRROR_SOURCE_URLS: ${{ inputs.source_urls }}
           MIRROR_DESTINATION_NAME: ${{ inputs.destination_name }}
           MIRROR_VISIBILITY: ${{ inputs.visibility || 'unchanged' }}
