@@ -65,7 +65,7 @@ For GitHub sources on **both** runners, the authenticated GitHub source adapter 
 ## Wipe protection and large-repository seeding
 
 - **Wipe detection:** Before updating a nonempty mirror, the runner compares the old and new default-branch trees and checks old default commits against all captured source branches and tags. It triggers a wipe archive only when the default-branch file count drops by at least 75% **and** at least 75% of old commits are unreachable from all source branches and tags. Both percentages come from the optional top-level `wipe_detection` block (`file_loss_percent`, `commit_loss_percent`; integers `1`-`100`, default `75`), validated by both runners and applied per repository.
-- **Wipe archive:** On a trigger, the runner creates a private `<mirror>-wipe-<UTC timestamp>` repository, disables Actions, copies and verifies the captured branch and tag object IDs, and sets its default branch before updating the mirror. Archive failure stops the update. The archive holds Git refs and reachable Git objects only—not releases, assets, LFS objects, settings, or hidden refs.
+- **Wipe archive:** On a trigger, the runner creates a private `<mirror>-wipe-<UTC timestamp>` repository, disables Actions, copies and verifies the captured branch and tag object IDs, and sets its default branch before updating the mirror. Archive failure stops the update. The archive holds Git refs and reachable Git objects only—not releases, assets, LFS objects, settings, or hidden refs. By contrast, **recreate/adoption archives** rename the existing mirror to `<mirror>-wipe-<UTC timestamp>`, preserving its releases and assets intact.
 - **Leases:** Ref updates and deletions use explicit leases and atomic pushes; concurrent new refs are left alone. Default-branch updates are separate API calls and not atomic with Git pushes.
 - **Large empty destinations:** If an empty destination's fetched pack exceeds 1,500 MiB, the runner seeds it in slices (5,000 first-parent commits per slice, halved on size rejection down to 1) to stay under GitHub's 2 GiB push limit, marking progress with `refs/repo-mirror/seed-in-progress` until final verification. Seeding is not atomic, and wipe detection does not apply during seeding.
 
@@ -90,6 +90,7 @@ When `ignore_releases` is enabled, the GitHub runner appends `(releases ignored;
 ## Failures and limits
 
 - A single failed repository or release does not stop other repositories or releases, but the batch exits non-zero.
+- On the GitHub runner with an authoritative management store, deleted-and-recreated explicit GitHub `repositories[]` entries are recovered before mirroring only when both `source.id` and `mirrors.<profile>.id` are pinned, `GET /repositories/{source.id}` returns HTTP 404, and graph-only fetches prove shared commit lineage with the existing mirror. Local runs without a store and GitLab/Forgejo sources continue to fail closed.
 - Bad configuration, duplicate mirror names, or failed `auto_discoveries` onboarding stop the run before copying.
 - Empty source repositories push and delete nothing.
 - Removing the source marker (`[repo-mirror: ...]` on GitHub, `repo-mirror-source: ...` on Forgejo) from a mirror's description stops updates to that mirror.
@@ -117,6 +118,7 @@ To run the GitHub mirror locally, export `DESTINATION_OWNER`, `MIRROR_TIMESTAMP_
 | `repo_mirror/github_api.py` | HTTP client, GitHub App token renewal, rate-limit cooldowns, and asset transfers. |
 | `repo_mirror/git_sync.py`, `snapshot_push.py`, `wipe_detection.py` | Git snapshots, lease-protected pushes, large-repo seeding, and wipe detection. |
 | `repo_mirror/auto_discoveries_onboarding.py` | Fail-closed `auto_discoveries` onboarding, ID pinning, and GitHub deletion adoption. |
+| `repo_mirror/source_recreate_recovery.py` | Explicit GitHub source-recreate recovery with 404 proof, lineage gate, archive rename, and CAS re-pin. |
 | `repo_mirror/migrations.py` | Shared post-batch relocation transaction engine. |
 | `repo_mirror/forgejo_schedule.py`, `forgejo_sync.py` | Self-hosted Forgejo batch scheduler and per-repository worker. |
 | `scheduler/auto_update.py`, `github_app.py`, `forgejo-actions.yml` | Standalone Forgejo launcher, GitHub App helper, and workflow template. |

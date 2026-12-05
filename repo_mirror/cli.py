@@ -144,23 +144,82 @@ def main(argv=None):
             return forgejo_clients[origin]
         return other_src
 
+    from repo_mirror.github_migration import store_from_environment, transaction_from_environment
+
     pre_transaction = None
     onboarding_result = None
+    recreate_result = None
+    has_pinned_explicit_github = any(
+        'discovered_by' not in entry
+        and entry['type'] == 'github'
+        and source_api_base(entry) == GITHUB
+        and type(entry.get('mirror', {}).get('source_id')) is int
+        and entry['mirror']['source_id'] > 0
+        for entry in entries
+    )
+    management_store = None
+    recovery_store = None
     if config.get('auto_discoveries'):
-        from repo_mirror.auto_discoveries_onboarding import onboard_auto_discoveries
-        from repo_mirror.github_migration import store_from_environment, transaction_from_environment
-
         pre_transaction = transaction_from_environment(os.environ, args.config, owner, destination_api=dst)
         if pre_transaction is not None:
             resumed = pre_transaction.recover()
             if resumed or pre_transaction.store.pending():
                 raise ValueError('pending migration requires reconciliation')
-        onboarding_store = store_from_environment(os.environ, args.config)
-        if onboarding_store is None:
+        management_store = store_from_environment(os.environ, args.config)
+        if management_store is None:
             raise ValueError('auto-discovery onboarding requires authoritative management configuration')
+        if has_pinned_explicit_github:
+            recovery_store = management_store
+    elif has_pinned_explicit_github and (
+        (os.environ.get('MIRROR_MANAGEMENT_REPOSITORY') or os.environ.get('GITHUB_REPOSITORY'))
+        and (os.environ.get('MIRROR_MANAGEMENT_TOKEN') or os.environ.get('MANAGEMENT_TOKEN') or os.environ.get('GH_TOKEN'))
+        and os.path.basename(args.config) == 'config.json'
+    ):
+        def _lazy_recovery_store():
+            try:
+                store = store_from_environment(os.environ, args.config)
+                if store is None:
+                    return None
+                pending_tx = transaction_from_environment(os.environ, args.config, owner, destination_api=dst)
+                if pending_tx is not None and pending_tx.store.pending():
+                    return None
+                return store
+            except Exception:
+                return None
+
+        recovery_store = _lazy_recovery_store
+    if recovery_store is not None:
+        from repo_mirror.source_recreate_recovery import recover_recreated_sources
+
+        try:
+            recreate_result = recover_recreated_sources(
+                config_bytes,
+                recovery_store,
+                source_client,
+                dst,
+                token,
+                owner=owner,
+                account_type=account_type,
+                use_graphql=config.get(GRAPHQL_CONFIG_KEY, True),
+                selected_urls=selected_urls,
+            )
+            if recreate_result.config_bytes != config_bytes:
+                config_bytes = recreate_result.config_bytes
+                config = normalize_config(json.loads(config_bytes, object_pairs_hook=unique_pairs))
+                entries = config["repositories"]
+        except Exception as exc:
+            recreate_result = None
+            print(
+                f"source recreate recovery skipped: {error_detail(exc)}",
+                file=sys.stderr,
+                flush=True,
+            )
+    if config.get('auto_discoveries'):
+        from repo_mirror.auto_discoveries_onboarding import onboard_auto_discoveries
+
         onboarding_result = onboard_auto_discoveries(
             config_bytes,
-            onboarding_store,
+            management_store,
             source_client,
             dst,
             owner=owner,
@@ -254,6 +313,10 @@ def main(argv=None):
         plan.append((len(entries), entry, name))
     known_rules = {rule['url'] for rule in config.get('auto_discoveries', ())}
     plan = filter_plan(plan, selected_urls, case_insensitive=True, known_rules=known_rules)
+    recreate_conflicts = {}
+    if recreate_result is not None and recreate_result.conflicts:
+        for conflict in recreate_result.conflicts:
+            recreate_conflicts[(conflict.owner.lower(), conflict.name.lower(), conflict.pinned_id)] = conflict.reason
     if onboarding_result is not None and onboarding_result.conflicts:
         from repo_mirror.auto_discoveries_onboarding import conflict_identity_keys
         from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
@@ -263,12 +326,21 @@ def main(argv=None):
             (index, entry, name)
             for index, entry, name in plan
             if (
-                entry['type'],
-                group_origin_key(entry['base_url']),
-                entry['owner'].lower(),
-                name.lower(),
-                entry.get('mirror', {}).get('source_id'),
-            ) not in conflicted
+                (
+                    entry['type'],
+                    group_origin_key(entry['base_url']),
+                    entry['owner'].lower(),
+                    name.lower(),
+                    entry.get('mirror', {}).get('source_id'),
+                ) not in conflicted
+                or (
+                    'discovered_by' not in entry
+                    and entry['type'] == 'github'
+                    and source_api_base(entry) == GITHUB
+                    and (entry['owner'].lower(), name.lower(), entry.get('mirror', {}).get('source_id'))
+                    in recreate_conflicts
+                )
+            )
         ]
     if ignore_override != "keep":
         # A one-run override covers exactly the sources named in this run and is
@@ -302,9 +374,21 @@ def main(argv=None):
                 allow_not_found=True,
             )
     failures = []
+    matched_recreate_keys = set()
     inactive = []
     ready = []
     for repo_index, (source_index, source, name) in enumerate(plan, 1):
+        if (
+            'discovered_by' not in source
+            and source['type'] == 'github'
+            and source_api_base(source) == GITHUB
+        ):
+            conflict_key = (source['owner'].lower(), name.lower(), source.get('mirror', {}).get('source_id'))
+            conflict_reason = recreate_conflicts.get(conflict_key)
+            if conflict_reason is not None:
+                matched_recreate_keys.add(conflict_key)
+                failures.append((repo_index, conflict_reason))
+                continue
         dest = destination_name(source, name)
         target = f"{GITHUB}/repos/{quote(owner, safe='')}/{quote(dest, safe='')}"
         try:
@@ -330,6 +414,10 @@ def main(argv=None):
             ready.append((repo_index, source_index, source, name, existing))
         except Exception as exc:
             failures.append((repo_index, error_detail(exc)))
+    for conflict_key, conflict_reason in recreate_conflicts.items():
+        if conflict_key not in matched_recreate_keys:
+            c_owner, c_name, _ = conflict_key
+            failures.append((None, (c_owner, c_name, conflict_reason)))
     succeeded = 0
     relocations = []
     original_stdout, original_stderr = sys.stdout, sys.stderr
@@ -496,8 +584,10 @@ def main(argv=None):
                 migration_failures.append(f"repository {repo_index} migration failed: {detail}")
                 print(f"repository {repo_index} migration failed: {detail}", file=sys.stderr, flush=True)
     print("\n===== Summary =====", file=sys.stderr, flush=True)
+    recovered_count = len(recreate_result.recovered) if recreate_result is not None else 0
+    recovered_suffix = f" recovered={recovered_count}" if recovered_count > 0 else ""
     print(
-        f"summary sources={len(entries)} discovery_failed=0 repositories={len(plan)} succeeded={succeeded} failed={len(failures)}",
+        f"summary sources={len(entries)} discovery_failed=0 repositories={len(plan)} succeeded={succeeded} failed={len(failures)}{recovered_suffix}",
         file=sys.stderr,
         flush=True,
     )
@@ -525,6 +615,14 @@ def main(argv=None):
         report_orphans(onboarding_result)
     if failures or migration_failures:
         for repo_index, kind in failures:
+            if repo_index is None:
+                c_owner, c_name, reason = kind
+                print(
+                    f"mirror failed for repository ({safe_label(c_owner)}/{safe_label(c_name)}): {reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             source_index, source, name = plan[repo_index - 1]
             print(
                 f"mirror failed for repository {repo_index} (source {source_index}/{len(entries)}, {safe_label(source.get('owner'))}/{safe_label(name)}): {kind}",

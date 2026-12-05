@@ -104,6 +104,7 @@ For each `auto_discoveries` rule (in order):
    - **Matched by `(origin.lower(), source_id)`:** Treat as already tracked (even if renamed upstream; the worker's relocation transaction updates it). Verify no conflicting URL or `discovered_by` mismatch.
    - **Matched by URL with a differing `source.id`:**
      - *GitHub runner, `github` `discovered_by` entry with a derived destination name and pinned destination ID:* Onboarding checks `GET /repositories/{pinned_id}`. If GitHub confirms HTTP 404 (upstream repository was deleted and recreated at the same URL), onboarding archives (renames) the old mirror and adopts the recreated repository under the new `source.id` and destination ID.
+     - *Explicit `repositories[]` entries (without `discovered_by`):* Deleted-and-recreated GitHub entries are handled before onboarding by `repo_mirror/source_recreate_recovery.py`, which requires both `source.id` and `mirrors.<profile>.id` pins, HTTP 404 proof on `source.id`, and shared commit lineage before renaming the existing mirror and creating/re-pinning the replacement. Unlike wipe archives (which are refs-only copies), adoption and recreate archives are repository **renames** that move the existing repository intact.
      - *All other ID mismatches (Forgejo runner, non-GitHub rules, standalone entries, custom destination names, unpinned destinations, or upstream still alive/indeterminate):* Onboarding records a per-repository `IdentityConflict`, skips mirroring that repository, and continues the rest of the batch rather than aborting it.
      - Missing or invalid `source.id` on an existing matched entry fails closed.
    - **Unmatched:** Queue for induction.
@@ -180,7 +181,7 @@ Key safe error strings on GitHub dispatch:
 | Destination creation | `GitHubAPI` (`PUT /actions/permissions`) | `ForgejoDestination` (`has_actions: False` at `POST`) |
 | GitLab asset limit | Fixed `MAX_ASSET_SIZE` (`2 GiB - 1`) | Requires `--asset-max-bytes` <= `2147483647` |
 | Manual owner-URL dispatch | Supported (`add_to_config`, `remove_from_config`, run filter) | Not supported (repository URLs only) |
-| Deleted-and-recreated adoption | Archives old mirror and adopts recreated `github` `discovered_by` repo with derived name | Records `IdentityConflict` and skips |
+| Deleted-and-recreated adoption | Archives old mirror and adopts recreated `github` `discovered_by` repo with derived name (and explicit pinned GitHub entries with shared commit lineage via `source_recreate_recovery.py`) | Records `IdentityConflict` and skips (explicit entries fail closed; Forgejo/GitLab follow-up) |
 | Pre-exec launcher | None (runs directly from workflow checkout) | Standalone `scheduler/auto_update.py` validates manifest before launching fetched scheduler |
 | Public source rule | Mirrors public/installation-visible sources | `visibility: "public"` enforces anonymous public source |
 
