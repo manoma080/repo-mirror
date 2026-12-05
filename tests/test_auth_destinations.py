@@ -98,6 +98,8 @@ class _FakeSourceAPI:
         pass
 
     def request(self, method, url, payload=None):
+        if "/repos/alice/one" in url:
+            return {"id": 1, "full_name": "alice/one", "default_branch": "main", "private": False}
         return {}
 
 
@@ -106,6 +108,8 @@ class _FakeGitHubAPI:
         self.token = token
 
     def request(self, method, url, payload=None):
+        if "/repos/alice/one" in url:
+            return {"id": 1, "full_name": "alice/one", "default_branch": "main", "private": False}
         return {}
 
 
@@ -347,6 +351,7 @@ class AuthAndDestinationsValidationTests(unittest.TestCase):
             "default_destination is required when multiple destinations are declared",
             "unknown default_destination",
             "unknown selected destination",
+            "conflicting destination selection",
             "at least one destination mirror is required",
             "mirror destination is not declared",
             "at least one destination profile is required",
@@ -531,7 +536,9 @@ class RunnerParityTests(unittest.TestCase):
             patch("repo_mirror.cli.mirror_repository", return_value=None),
             redirect_stderr(stderr),
         ):
-            gql.return_value.fetch_repositories_metadata.return_value = {}
+            gql.return_value.fetch_repositories_metadata.side_effect = (
+                lambda repos, **_kw: {(o.lower(), n.lower()): None for o, n in repos}
+            )
             try:
                 cli.main(["--config", str(cfg_path)])
             except Exception as exc:
@@ -605,9 +612,81 @@ class RunnerParityTests(unittest.TestCase):
             "stdout": stdout.getvalue(),
         }
 
+    def _run_forgejo_sync(self, doc, env_extra, tmp_path):
+        cfg_path = tmp_path / "config-forgejo-sync.json"
+        before_bytes = json.dumps(doc).encode("utf-8")
+        cfg_path.write_bytes(before_bytes)
+        tok = tmp_path / "fj-token"
+        tok.write_text("bootstrap-token\n", encoding="utf-8")
+        tok.chmod(0o600)
+        sec = tmp_path / "ts-secret"
+        sec.write_text(("s" * 32) + "\n", encoding="utf-8")
+        sec.chmod(0o600)
+        jdir = tmp_path / "journal"
+        jdir.mkdir(mode=0o700, exist_ok=True)
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        env = {**env_extra.get("env", {})}
+        source_url = env_extra.get("sync_source", "https://github.com/alice/one")
+        cmd = [
+            "--config",
+            str(cfg_path),
+            "--source",
+            source_url,
+            "--token-file",
+            str(tok),
+            "--timestamp-secret-file",
+            str(sec),
+            "--journal-dir",
+            str(jdir),
+            "--owner",
+            env_extra.get("owner", "labadmin"),
+            "--port",
+            "3000",
+            "--app-id",
+            "123",
+            "--private-key-file",
+            str(tok),
+            "--source-app-owner",
+            "src-owner",
+        ]
+        if env_extra.get("cli_destination"):
+            cmd += ["--destination", env_extra["cli_destination"]]
+        captured_tokens = []
+
+        def _fake_dest(api, owner, organization=False):
+            captured_tokens.append(api.token())
+            return object()
+
+        from contextlib import nullcontext
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("repo_mirror.forgejo_sync.ForgejoDestination", side_effect=_fake_dest),
+            patch("repo_mirror.forgejo_sync.destination_locks", return_value=nullcontext()),
+            patch("repo_mirror.forgejo_sync._sync_requested", return_value=0),
+            redirect_stderr(stderr),
+            redirect_stdout(stdout),
+        ):
+            code = forgejo_sync.main(cmd)
+        err_msg = None
+        if code != 0:
+            line = stderr.getvalue().strip().splitlines()[-1] if stderr.getvalue().strip() else ""
+            err_msg = line.removeprefix("FORGEJO_FAILURE: ")
+        return {
+            "exit_code": code,
+            "error": err_msg,
+            "unchanged": cfg_path.read_bytes() == before_bytes,
+            "stderr": stderr.getvalue(),
+            "dest_tokens": captured_tokens,
+        }
+
     def test_parity_across_accept_and_reject_scenarios(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            missing_file = tmp_path / "missing-secret"
+            empty_file = tmp_path / "empty-secret"
+            empty_file.write_text("   \n", encoding="utf-8")
+            empty_file.chmod(0o600)
             bad_mode_file = tmp_path / "bad-mode"
             bad_mode_file.write_text("secret-value\n", encoding="utf-8")
             bad_mode_file.chmod(0o644)
@@ -640,7 +719,7 @@ class RunnerParityTests(unittest.TestCase):
                             {"source": {"url": "https://github.com/alice/only-d2", "id": 1}, "mirrors": {"d2": {}}}
                         ],
                     ),
-                    {"env": {"FORGEJO_DEST_TOKEN": "tok"}},
+                    {"env": {"FORGEJO_DEST_TOKEN": "tok"}, "skip_sync": True},
                     0,
                     None,
                 ),
@@ -652,7 +731,9 @@ class RunnerParityTests(unittest.TestCase):
                             "d2": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"},
                         },
                         default_destination="d1",
-                        repositories=[],
+                        repositories=[
+                            {"source": {"url": "https://github.com/alice/one"}, "mirrors": {"d2": {}}}
+                        ],
                     ),
                     lambda: _forgejo_doc(
                         destinations={
@@ -660,9 +741,11 @@ class RunnerParityTests(unittest.TestCase):
                             "d2": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
                         },
                         default_destination="d1",
-                        repositories=[],
+                        repositories=[
+                            {"source": {"url": "https://github.com/alice/one"}, "mirrors": {"d2": {}}}
+                        ],
                     ),
-                    {"env": {"MIRROR_DESTINATION": "d2", "FORGEJO_DEST_TOKEN": "tok"}},
+                    {"env": {"MIRROR_DESTINATION": "d2", "FORGEJO_DEST_TOKEN": "tok"}, "expected_dest_token": "tok"},
                     0,
                     None,
                 ),
@@ -719,6 +802,82 @@ class RunnerParityTests(unittest.TestCase):
                     "authentication secret file path must be absolute",
                 ),
                 (
+                    "missing-from-file",
+                    lambda: _github_doc(
+                        auths={
+                            "mirrorbot": {
+                                "type": "github-app",
+                                "app_id": {"from_env": "MIRROR_APP_ID"},
+                                "private_key": {"from_file": str(missing_file)},
+                            }
+                        }
+                    ),
+                    lambda: _forgejo_doc(
+                        auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_file": str(missing_file)}}},
+                        repositories=[{"source": {"url": "https://github.com/alice/one"}, "mirrors": {"fj-primary": {}}}],
+                    ),
+                    {},
+                    2,
+                    "authentication secret file is unreadable",
+                ),
+                (
+                    "empty-from-file",
+                    lambda: _github_doc(
+                        auths={
+                            "mirrorbot": {
+                                "type": "github-app",
+                                "app_id": {"from_env": "MIRROR_APP_ID"},
+                                "private_key": {"from_file": str(empty_file)},
+                            }
+                        }
+                    ),
+                    lambda: _forgejo_doc(
+                        auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_file": str(empty_file)}}},
+                        repositories=[{"source": {"url": "https://github.com/alice/one"}, "mirrors": {"fj-primary": {}}}],
+                    ),
+                    {},
+                    2,
+                    "authentication secret file is empty",
+                ),
+                (
+                    "mode-0644-from-file",
+                    lambda: _github_doc(
+                        auths={
+                            "mirrorbot": {
+                                "type": "github-app",
+                                "app_id": {"from_env": "MIRROR_APP_ID"},
+                                "private_key": {"from_file": str(bad_mode_file)},
+                            }
+                        }
+                    ),
+                    lambda: _forgejo_doc(
+                        auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_file": str(bad_mode_file)}}},
+                        repositories=[{"source": {"url": "https://github.com/alice/one"}, "mirrors": {"fj-primary": {}}}],
+                    ),
+                    {},
+                    2,
+                    "authentication secret file must be owner-only and not a symlink",
+                ),
+                (
+                    "symlink-from-file",
+                    lambda: _github_doc(
+                        auths={
+                            "mirrorbot": {
+                                "type": "github-app",
+                                "app_id": {"from_env": "MIRROR_APP_ID"},
+                                "private_key": {"from_file": str(link_file)},
+                            }
+                        }
+                    ),
+                    lambda: _forgejo_doc(
+                        auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_file": str(link_file)}}},
+                        repositories=[{"source": {"url": "https://github.com/alice/one"}, "mirrors": {"fj-primary": {}}}],
+                    ),
+                    {},
+                    2,
+                    "authentication secret file must be owner-only and not a symlink",
+                ),
+                (
                     "multiple-destinations-without-default",
                     lambda: _github_doc(
                         destinations={
@@ -756,6 +915,8 @@ class RunnerParityTests(unittest.TestCase):
                     gh_dir.mkdir(exist_ok=True)
                     fj_dir = tmp_path / f"fj-{name}"
                     fj_dir.mkdir(exist_ok=True)
+                    fjs_dir = tmp_path / f"fjs-{name}"
+                    fjs_dir.mkdir(exist_ok=True)
                     gh_res = self._run_github(gh_factory(), env_extra, gh_dir)
                     fj_res = self._run_forgejo(fj_factory(), env_extra, fj_dir)
                     self.assertEqual(gh_res["exit_code"], expected_code, gh_res)
@@ -765,3 +926,524 @@ class RunnerParityTests(unittest.TestCase):
                     if expected_err is not None:
                         self.assertIn(expected_err, gh_res["error"])
                         self.assertIn(expected_err, fj_res["error"])
+                    if not env_extra.get("skip_sync"):
+                        fjs_res = self._run_forgejo_sync(fj_factory(), env_extra, fjs_dir)
+                        self.assertEqual(fjs_res["exit_code"], expected_code, fjs_res)
+                        self.assertTrue(fjs_res["unchanged"])
+                        if expected_err is not None:
+                            self.assertIn(expected_err, fjs_res["error"])
+                        if env_extra.get("expected_dest_token") is not None:
+                            self.assertEqual(fjs_res["dest_tokens"], [env_extra["expected_dest_token"]])
+
+
+class PassABlockerTests(unittest.TestCase):
+    def _run_launcher(self, doc, *, extra_args=(), env_extra=None):
+        import subprocess
+        from scheduler import auto_update
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "repo_mirror").mkdir()
+            (repo / "repo_mirror" / "forgejo_schedule.py").write_text("# scheduler\n", encoding="utf-8")
+            (repo / "repo_mirror" / "forgejo_dispatch_runtime.py").write_text("# dispatch\n", encoding="utf-8")
+            (repo / "config-forgejo.json").write_text(json.dumps(doc), encoding="utf-8")
+            for args in (
+                ["init", "-b", "main"],
+                ["config", "user.email", "test@example.com"],
+                ["config", "user.name", "test"],
+                ["add", "."],
+                ["commit", "-m", "fixture"],
+            ):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            helper = root / "helper.py"
+            helper.write_text(
+                "import os,sys\na=sys.argv[sys.argv.index('--')+1:]\na[-2]=" + repr(str(repo)) + "\nos.execvp(a[0],a)\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o700)
+            (root / "secret").write_text("x" * 32, encoding="utf-8")
+            (root / "secret").chmod(0o600)
+            (root / "journal").mkdir(mode=0o700)
+            real_checked = auto_update.checked_process
+            spawned = []
+
+            def checked(command, **kwargs):
+                if kwargs.get("scheduler"):
+                    spawned.append(command)
+                    return 0
+                return real_checked(command, **kwargs)
+
+            stderr = io.StringIO()
+            env = {"PATH": os.environ.get("PATH", ""), **(env_extra or {})}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(auto_update, "checked_process", side_effect=checked),
+                redirect_stderr(stderr),
+            ):
+                code = auto_update.main(
+                    [
+                        "--remote", "https://github.com/a/b.git",
+                        "--state-dir", str(root / "state"),
+                        "--job-lock", str(root / "job"),
+                        "--helper", str(helper),
+                        "--installation", "123456",
+                        "--",
+                        "--lock", str(root / "lock"),
+                        "--token-file", "unused",
+                        "--timestamp-secret-file", str(root / "secret"),
+                        "--journal-dir", str(root / "journal"),
+                        "--owner", "labadmin",
+                        "--port", "3000",
+                        *extra_args,
+                    ]
+                )
+            return code, spawned, stderr.getvalue()
+
+    def test_blocker1_launcher_rejects_manual_input_runtime_mismatch_before_spawning(self):
+        doc = _forgejo_doc(
+            destinations={
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+            },
+            default_destination="dest-a",
+        )
+        code, spawned, _ = self._run_launcher(
+            doc,
+            env_extra={"FORGEJO_MANUAL_INPUTS": json.dumps({"destination": "dest-b"})},
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(spawned, [])
+
+    def test_blocker1_launcher_and_worker_reject_destination_disagreement(self):
+        doc = _forgejo_doc(
+            destinations={
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+            },
+            default_destination="dest-a",
+            repositories=[{"source": {"url": "https://github.com/alice/one"}, "mirrors": {"dest-a": {}, "dest-b": {}}}],
+        )
+        # Disagreement in launcher: manual input + --destination
+        code, spawned, _ = self._run_launcher(
+            doc,
+            extra_args=("--destination", "dest-a"),
+            env_extra={"FORGEJO_MANUAL_INPUTS": json.dumps({"destination": "dest-b"})},
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(spawned, [])
+
+        # Same-value duplicates succeed in launcher
+        code_same, spawned_same, _ = self._run_launcher(
+            doc,
+            extra_args=("--destination", "dest-a"),
+            env_extra={"FORGEJO_MANUAL_INPUTS": json.dumps({"destination": "dest-a"})},
+        )
+        self.assertEqual(code_same, 0)
+        self.assertEqual(len(spawned_same), 1)
+
+        # Disagreement in forgejo_schedule worker
+        fj_res = RunnerParityTests()._run_forgejo(
+            doc,
+            {
+                "cli_destination": "dest-a",
+                "env": {
+                    "FORGEJO_MANUAL_INPUTS": json.dumps({"destination": "dest-b"}),
+                    "FORGEJO_DEST_TOKEN": "tok",
+                },
+            },
+            Path(tempfile.mkdtemp()),
+        )
+        self.assertEqual(fj_res["exit_code"], 2)
+        self.assertIn("conflicting destination selection", fj_res["error"])
+
+        # Disagreement in forgejo_sync worker
+        fjs_res = RunnerParityTests()._run_forgejo_sync(
+            doc,
+            {
+                "cli_destination": "dest-a",
+                "env": {"MIRROR_DESTINATION": "dest-b", "FORGEJO_DEST_TOKEN": "tok"},
+            },
+            Path(tempfile.mkdtemp()),
+        )
+        self.assertEqual(fjs_res["exit_code"], 2)
+        self.assertIn("conflicting destination selection", fjs_res["error"])
+
+    def test_blocker2_relocation_and_migration_record_on_selected_second_destination(self):
+        from repo_mirror.forgejo_automatic_transition import prepare_source_transition
+        from repo_mirror.forgejo_migration import ForgejoMigration
+        from repo_mirror.migrations_store import FileMigrations, MigrationsStore
+
+        secret = "s" * 32
+        # (a) repositories[0] has only dest-a; repositories[1] has only dest-b (default)
+        doc_a = _forgejo_doc(
+            destinations={
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+            },
+            default_destination="dest-b",
+            repositories=[
+                {"source": {"url": "https://github.com/alice/only-a", "id": 10}, "mirrors": {"dest-a": {"name": "only-a", "id": 100}}},
+                {"source": {"url": "https://github.com/alice/old-b", "id": 20}, "mirrors": {"dest-b": {"name": "custom-b", "id": 200}}},
+            ],
+        )
+        moved_a = prepare_source_transition(
+            doc_a, 0, {"id": 20, "full_name": "alice/new-b", "html_url": "https://github.com/alice/new-b", "clone_url": "https://github.com/alice/new-b.git"}, 3000, "labadmin", secret, selected_destination="dest-b"
+        )
+        self.assertEqual(moved_a["repositories"][0], doc_a["repositories"][0])
+        self.assertIn("legacy", moved_a["repositories"][1]["mirrors"]["dest-b"])
+        self.assertEqual(moved_a["repositories"][1]["source"]["url"], "https://github.com/alice/new-b")
+
+        # (b) repositories[0] carries both routes; relocate on dest-b
+        doc_b = _forgejo_doc(
+            destinations={
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+            },
+            default_destination="dest-b",
+            repositories=[
+                {
+                    "source": {"url": "https://github.com/alice/old-both", "id": 30},
+                    "mirrors": {"dest-a": {"name": "keep-a", "id": 300}, "dest-b": {"name": "custom-b", "id": 301}},
+                },
+            ],
+        )
+        moved_b = prepare_source_transition(
+            doc_b, 0, {"id": 30, "full_name": "alice/new-both", "html_url": "https://github.com/alice/new-both", "clone_url": "https://github.com/alice/new-both.git"}, 3000, "labadmin", secret, selected_destination="dest-b"
+        )
+        self.assertEqual(moved_b["repositories"][0]["mirrors"]["dest-a"], doc_b["repositories"][0]["mirrors"]["dest-a"])
+        self.assertIn("legacy", moved_b["repositories"][0]["mirrors"]["dest-b"])
+
+        # ForgejoMigration.apply records destination.profile == "dest-b"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            doc_bytes = (json.dumps(doc_a, indent=2) + "\n").encode("utf-8")
+            world = {"config": doc_bytes, "repos": {"custom-b": {"id": 200, "full_name": "labadmin/custom-b", "private": True, "has_actions": False, "mirror": False, "description": "repo-mirror-source: github.com/alice/old-b"}}}
+
+            class FakeCAS:
+                def read(self):
+                    return world["config"]
+                def replace(self, before, after):
+                    world["config"] = after
+
+            class FakeDest:
+                def get(self, name):
+                    return world["repos"].get(name)
+                def rename(self, old, new):
+                    pass
+
+            store = MigrationsStore(FileMigrations(str(root / "migrations.json")), secret)
+            mig = ForgejoMigration(
+                store, FakeCAS(), FakeDest(), lambda o, ow, n: {"id": 20, "full_name": "alice/new-b", "html_url": "https://github.com/alice/new-b", "clone_url": "https://github.com/alice/new-b.git"},
+                secret, 3000, "labadmin", selected_destination="dest-b",
+            )
+            reloc = {"url": "https://github.com/alice/old-b", "canonical": "https://github.com/alice/new-b", "source_id": 20, "destination_id": 200}
+            entry = mig._plan(doc_bytes, 0)
+            self.assertEqual(entry["destination"]["profile"], "dest-b")
+            mig.apply(doc_bytes, reloc)
+            published = json.loads(world["config"].decode("utf-8"))
+            self.assertEqual(published["repositories"][0], doc_a["repositories"][0])
+            self.assertIn("legacy", published["repositories"][1]["mirrors"]["dest-b"])
+
+    def test_blocker3_recreate_recovery_github_and_forgejo_selected_route_and_token(self):
+        from repo_mirror.auto_discoveries_onboarding import GitHubDestinationOnboardingAdapter, ForgejoDestinationOnboardingAdapter
+        from repo_mirror.source_recreate_recovery import LineageCheckResult, recover_recreated_sources
+
+        # GitHub runner: repo 0 has only dest-a (skipped untouched), repo 1 has both routes (only dest-b updated)
+        gh_doc = _github_doc(
+            destinations={
+                "dest-a": {"type": "github", "url": "https://github.com", "owner": "other-owner", "auth": "mirrorbot"},
+                "dest-b": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"},
+            },
+            default_destination="dest-b",
+            repositories=[
+                {"source": {"url": "https://github.com/alice/only-a", "id": 10}, "mirrors": {"dest-a": {"name": "only-a", "id": 100}}},
+                {"source": {"url": "https://github.com/alice/both", "id": 20}, "mirrors": {"dest-a": {"name": "both-a", "id": 200}, "dest-b": {"name": "both-b", "id": 201}}},
+            ],
+        )
+        gh_bytes = (json.dumps(gh_doc, indent=2) + "\n").encode("utf-8")
+
+        class FakeGHAPI:
+            def __init__(self):
+                self.calls = []
+                self.created = False
+                self.renamed = None
+            def request(self, method, path, payload=None):
+                self.calls.append((method, path))
+                if method == "GET" and path.endswith("/user"):
+                    return {"login": "mirror-owner"}
+                if method == "GET" and path.endswith("/repos/mirror-owner/both-b"):
+                    repo_id = 999 if self.created else 201
+                    return {"id": repo_id, "name": "both-b", "full_name": "mirror-owner/both-b", "owner": {"login": "mirror-owner"}, "default_branch": "main", "private": True, "description": "[repo-mirror: github:https://github.com/alice/both]"}
+                if method == "GET" and "/repos/mirror-owner/both-b-wipe-" in path:
+                    if self.renamed is None:
+                        return None
+                    return {"id": 201, "name": self.renamed, "full_name": f"mirror-owner/{self.renamed}"}
+                if method == "GET" and path.endswith("/actions/permissions"):
+                    return {"enabled": False}
+                if method == "PATCH" and path.endswith("/repos/mirror-owner/both-b"):
+                    self.renamed = payload["name"]
+                    return {"id": 201, "name": self.renamed, "full_name": f"mirror-owner/{self.renamed}"}
+                if method == "POST" and (path.endswith("/orgs/mirror-owner/repos") or path.endswith("/user/repos")):
+                    self.created = True
+                    return {"id": 999, "name": "both-b", "full_name": "mirror-owner/both-b", "owner": {"login": "mirror-owner"}, "private": True, "description": "[repo-mirror: github:https://github.com/alice/both]"}
+                if method == "PUT" and path.endswith("/actions/permissions"):
+                    return {}
+                return None
+
+        class FakeSrcClient:
+            def request(self, method, url):
+                if url.endswith("/repositories/20"):
+                    from urllib.error import HTTPError
+                    raise HTTPError(url, 404, "Not Found", {}, None)
+                if url == "/repos/alice/both":
+                    return {"id": 202, "full_name": "alice/both", "default_branch": "main", "private": False}
+                raise AssertionError(f"unexpected source lookup: {url}")
+
+        class FakeStore:
+            def __init__(self, initial):
+                self.data = initial
+            def read(self):
+                return self.data, "sha0"
+            def publish(self, expected, new_data):
+                self.data = new_data
+
+        with (
+            patch("repo_mirror.source_recreate_recovery._fetch_live_metadata", return_value={("github", ("github.com", 443), "alice", "both"): {"id": 202, "full_name": "alice/both", "default_branch": "main", "private": False, "clone_url": "https://github.com/alice/both.git"}}),
+            patch("repo_mirror.source_recreate_recovery.check_commit_lineage", return_value=LineageCheckResult(True, None)),
+        ):
+            gh_store = FakeStore(gh_bytes)
+            res = recover_recreated_sources(
+                gh_bytes,
+                gh_store,
+                lambda _stub: FakeSrcClient(),
+                GitHubDestinationOnboardingAdapter(FakeGHAPI(), "mirror-owner", "personal"),
+                {"https://github.com": ("x-access-token", "tok")},
+                profile="dest-b",
+                archive_timestamp="20261205T000000Z",
+                stream=io.StringIO(),
+            )
+            updated_gh = json.loads(res.config_bytes.decode("utf-8"))
+            self.assertEqual(updated_gh["repositories"][0], gh_doc["repositories"][0])
+            self.assertEqual(updated_gh["repositories"][1]["mirrors"]["dest-a"], gh_doc["repositories"][1]["mirrors"]["dest-a"])
+            self.assertEqual(updated_gh["repositories"][1]["source"]["id"], 202)
+            self.assertEqual(updated_gh["repositories"][1]["mirrors"]["dest-b"]["id"], 999)
+
+        # Forgejo runner via forgejo_schedule.main: uses authentication token, not bootstrap token
+        fj_doc = _forgejo_doc(
+            auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_env": "FORGEJO_DEST_TOKEN"}}},
+            destinations={
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+            },
+            default_destination="dest-b",
+            repositories=[
+                {"source": {"url": "https://github.com/alice/only-a", "id": 10}, "mirrors": {"dest-a": {"name": "only-a", "id": 100}}},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp_path = Path(d)
+            cfg_path = tmp_path / "config-forgejo.json"
+            cfg_path.write_text(json.dumps(fj_doc), encoding="utf-8")
+            tok = tmp_path / "fj-token"
+            tok.write_text("bootstrap-token\n", encoding="utf-8")
+            tok.chmod(0o600)
+            sec = tmp_path / "ts-secret"
+            sec.write_text(("s" * 32) + "\n", encoding="utf-8")
+            sec.chmod(0o600)
+            jdir = tmp_path / "journal"
+            jdir.mkdir(mode=0o700)
+            used_tokens = []
+
+            def fake_recover(cfg_bytes, store, src_client, adapter, *a, **kw):
+                used_tokens.append((adapter.api.token(), kw.get("profile")))
+                from repo_mirror.source_recreate_recovery import RecreateRecoveryResult
+                return RecreateRecoveryResult(cfg_bytes, (), ())
+
+            with (
+                patch.dict(os.environ, {"FORGEJO_DEST_TOKEN": "dest-auth-token"}, clear=True),
+                patch("repo_mirror.source_recreate_recovery.recover_recreated_sources", side_effect=fake_recover),
+                patch("repo_mirror.forgejo_schedule.subprocess.Popen") as popen,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                popen.return_value.poll.return_value = 0
+                popen.return_value.pid = 99999
+                code = forgejo_schedule.main(
+                    [
+                        "run", "--manifest", str(cfg_path),
+                        "--token-file", str(tok), "--timestamp-secret-file", str(sec),
+                        "--journal-dir", str(jdir), "--lock", str(tmp_path / "batch.lock"),
+                        "--owner", "labadmin", "--port", "3000",
+                        "--config-repo", "owner/cfg",
+                        "--app-id", "123", "--private-key-file", str(tok), "--source-app-owner", "src",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(used_tokens, [("dest-auth-token", "dest-b")])
+
+    def test_blocker4_destination_token_does_not_overwrite_cas_bootstrap_token(self):
+        from types import SimpleNamespace
+        from repo_mirror.forgejo_migration import build_migration
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp_path = Path(d)
+            tok = tmp_path / "fj-token"
+            tok.write_text("bootstrap-token\n", encoding="utf-8")
+            tok.chmod(0o600)
+            args = SimpleNamespace(
+                forgejo_config_repo="labadmin/control",
+                forgejo_config_id=42,
+                config_repo=None,
+                app_id=None,
+                private_key_file=None,
+                token_file=str(tok),
+                port=3000,
+                owner="labadmin",
+                journal_dir=str(tmp_path),
+            )
+            tx = build_migration(args, "s" * 32)
+            self.assertIsNot(tx.cas.api, tx.destination.api)
+            self.assertEqual(tx.cas.api.token(), "bootstrap-token")
+            tx.destination.api.token = lambda: "dest-auth-token"
+            self.assertEqual(tx.cas.api.token(), "bootstrap-token")
+
+    def test_blocker6_launcher_and_worker_reject_invalid_non_selected_routes(self):
+        base_dests = {
+            "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+            "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+        }
+        bad_shapes = [
+            # duplicate destination name on non-selected dest-a
+            [
+                {"source": {"url": "https://github.com/alice/one"}, "mirrors": {"dest-a": {"name": "dup"}}},
+                {"source": {"url": "https://github.com/alice/two"}, "mirrors": {"dest-a": {"name": "dup"}}},
+            ],
+            # bad legacy mapping on non-selected dest-a
+            [
+                {"source": {"url": "https://github.com/alice/one", "id": 1}, "mirrors": {"dest-a": {"id": 2, "legacy": {"url": "https://github.com/alice/old"}}}},
+            ],
+            # bad id type on non-selected dest-a
+            [
+                {"source": {"url": "https://github.com/alice/one", "id": "not-an-int"}, "mirrors": {"dest-a": {"id": 2}}},
+            ],
+            # duplicate source.url on non-selected dest-a
+            [
+                {"source": {"url": "https://github.com/alice/one"}, "mirrors": {"dest-a": {"name": "n1"}}},
+                {"source": {"url": "https://github.com/alice/one"}, "mirrors": {"dest-a": {"name": "n2"}}},
+            ],
+        ]
+        for repos in bad_shapes:
+            doc = _forgejo_doc(destinations=base_dests, default_destination="dest-b", repositories=repos)
+            self.assertFalse(valid_manifest(doc, selected_destination="dest-b"), repos)
+            with self.assertRaises(ValueError):
+                forgejo_sync.parse_manifest(doc, selected_destination="dest-b")
+
+    def test_note1_cli_error_path_pops_mirror_app_private_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "bad.json"
+            cfg.write_text('{"invalid": true}', encoding="utf-8")
+            env = {
+                "MIRROR_TIMESTAMP_SECRET": "x" * 32,
+                "DESTINATION_OWNER": "mirror-owner",
+                "MIRROR_APP_ID": "123",
+                "MIRROR_APP_PRIVATE_KEY": "secret-key-material",
+            }
+            with patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    cli.main(["--config", str(cfg)])
+                self.assertNotIn("MIRROR_APP_PRIVATE_KEY", os.environ)
+
+    def test_note2_auto_discovery_adoption_missing_selected_route_refuses_cleanly(self):
+        doc = _github_doc(
+            destinations={
+                "dest-a": {"type": "github", "url": "https://github.com", "owner": "other", "auth": "mirrorbot"},
+                "dest-b": {"type": "github", "url": "https://github.com", "owner": "mirror-owner", "auth": "mirrorbot"},
+            },
+            default_destination="dest-b",
+            repositories=[
+                {"source": {"url": "https://github.com/Alice/alpha", "id": 101}, "discovered_by": "https://github.com/Alice", "mirrors": {"dest-a": {"name": "mirror-Alice-alpha", "id": 7001}}},
+            ],
+        )
+        doc["auto_discoveries"] = [{"type": "github", "url": "https://github.com/Alice"}]
+        raw_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+        class _Store:
+            def __init__(self):
+                self.data = raw_bytes
+            def read(self):
+                return self.data, "sha1"
+            def publish(self, expected, new_bytes):
+                self.data = new_bytes
+
+        class _Src:
+            def request(self, method, url):
+                if url.endswith("/repositories/101"):
+                    from urllib.error import HTTPError
+                    raise HTTPError(url, 404, "Not Found", {}, None)
+                return {"id": 1, "login": "Alice", "type": "User"}
+            def pages(self, url):
+                return [{"name": "alpha", "id": 102, "full_name": "Alice/alpha", "clone_url": "https://github.com/Alice/alpha.git", "html_url": "https://github.com/Alice/alpha", "archived": False, "disabled": False, "private": False}]
+
+        class _Dest:
+            allow_forgejo_port = False
+            def validate_config(self, cfg):
+                normalize_config(cfg, selected_destination="dest-b")
+            def default_destination_name(self, rule, name):
+                return f"mirror-Alice-{name}"
+            def marker_for_rule(self, rule, name):
+                return f"mirror-of: https://github.com/Alice/{name}"
+            def get_repository(self, name):
+                return {"id": 7001, "full_name": f"mirror-owner/{name}", "description": "mirror-of: https://github.com/Alice/alpha"}
+            def check_marker(self, repo, marker):
+                pass
+            def rename_repository(self, old, new, *, expected_id=None):
+                pass
+
+        result = onboard_auto_discoveries(
+            raw_bytes, _Store(), lambda _r: _Src(), destination_adapter=_Dest(),
+            selected_destination="dest-b", stream=io.StringIO(),
+        )
+        self.assertEqual(len(result.conflicts), 1)
+        self.assertEqual(result.conflicts[0].reason, "cannot adopt a repository without a pinned destination id")
+
+    def test_note3_non_utf8_secret_file_reports_unreadable(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad_utf8 = Path(d) / "bad-utf8"
+            bad_utf8.write_bytes(b"\xff\xfe\xfd")
+            bad_utf8.chmod(0o600)
+            doc = _forgejo_doc(
+                auths={"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_file": str(bad_utf8)}}},
+            )
+            with self.assertRaisesRegex(ValueError, "authentication 'forgejo-labadmin': authentication secret file is unreadable"):
+                resolve_destination_credentials(doc, "fj-primary")
+
+    def test_note4_gitlab_onboarding_forgejo_accepts_authentications_and_default_destination(self):
+        from repo_mirror import gitlab_onboarding_forgejo
+
+        doc = {
+            "authentications": {"forgejo-labadmin": {"type": "forgejo-token", "token": {"from_env": "FORGEJO_TOKEN"}}},
+            "destinations": {
+                "dest-a": {"type": "forgejo", "url": "http://127.0.0.1:3001", "owner": "other", "auth": "forgejo-labadmin"},
+                "dest-b": {"type": "forgejo", "url": "http://127.0.0.1:3000", "owner": "labadmin", "auth": "forgejo-labadmin"},
+            },
+            "default_destination": "dest-b",
+            "repositories": [],
+            "groups": [{"type": "gitlab", "base_url": "https://gitlab.com", "owner": "team", "id": 7, "repos": "all"}],
+        }
+        doc_bytes = json.dumps(doc).encode("utf-8")
+
+        class _CAS:
+            def read(self):
+                return doc_bytes
+            def replace(self, before, after):
+                pass
+
+        class _Src:
+            def request(self, method, url):
+                return {"id": 7, "visibility": "public", "full_path": "team"}
+            def pages(self, url):
+                return []
+
+        gitlab_onboarding_forgejo.onboard(doc_bytes, _Src(), object(), _CAS(), "labadmin")

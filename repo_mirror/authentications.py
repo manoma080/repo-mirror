@@ -130,6 +130,25 @@ def validate_destinations(config, provider, *, allow_empty_legacy=False):
     return destinations
 
 
+CONFLICTING_DESTINATION_SELECTION = "conflicting destination selection"
+
+
+def resolve_selected_destination(*choices):
+    """Return the single non-empty destination choice, rejecting any disagreement."""
+    values = []
+    for choice in choices:
+        if choice is None or choice == "":
+            continue
+        if not isinstance(choice, str):
+            raise ValueError("unknown selected destination")
+        values.append(choice)
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise ValueError(CONFLICTING_DESTINATION_SELECTION)
+    return values[0]
+
+
 def select_destination(config, selected=None):
     """Return the selected destination name from override, `default_destination`, or sole entry."""
     destinations = config["destinations"]
@@ -161,6 +180,8 @@ def resolve_secret_ref(ref, auth_name, *, multiline=False):
         raise _auth_error(auth_name, "authentication secret file path must be absolute")
     try:
         raw, _ = read_secure_file(file_path)
+    except UnicodeDecodeError:
+        raise _auth_error(auth_name, "authentication secret file is unreadable") from None
     except ValueError:
         raise _auth_error(auth_name, "authentication secret file must be owner-only and not a symlink") from None
     except OSError as exc:

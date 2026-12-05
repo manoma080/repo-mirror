@@ -233,8 +233,9 @@ def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_
     owns publication (including a compare-and-swap on the original bytes) and
     reconciliation if a callback fails after creating a destination.
     """
+    from repo_mirror.authentications import resolve_selected_destination
     parts, add, remove, destination, visibility, releases, input_destination = _options(inputs)
-    selected_destination = selected_destination or input_destination or None
+    selected_destination = resolve_selected_destination(selected_destination, input_destination)
     config = copy.deepcopy(document)
     if isinstance(config, list) and not parts:
         parse_manifest(config)

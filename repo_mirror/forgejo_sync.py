@@ -145,7 +145,7 @@ def parse_source(value, source_type=None):
 
 
 
-def normalize_named(sources, *, selected_destination=None):
+def _normalize_named_by_destination(sources, *, selected_destination=None):
     from repo_mirror.adhoc import parse_repo_url
     from repo_mirror.authentications import select_destination, validate_destinations
     from repo_mirror.config_named import GRAPHQL_CONFIG_KEY, _GENERATED, _normalize_auto_discoveries
@@ -173,7 +173,7 @@ def normalize_named(sources, *, selected_destination=None):
     if not isinstance(repositories, list):
         raise ValueError('invalid named manifest')
     destination = select_destination(sources, selected_destination)
-    result = []
+    by_dest = {dest_name: [] for dest_name in destinations}
     seen_destinations = {dest_name: {} for dest_name in destinations}
     for repo in repositories:
         if (
@@ -255,8 +255,7 @@ def normalize_named(sources, *, selected_destination=None):
                 if existing_legacy_id is not None and existing_legacy_id != identity:
                     raise ValueError('conflicting destination')
                 dest_seen[legacy_key] = identity
-            if dest_key_name == destination:
-                result.append(item)
+            by_dest[dest_key_name].append(item)
     for rule in normalized_rules:
         for repo_key, ov in rule['overrides'].items():
             ov_identity = (rule['base_url'].lower(), rule['owner'].lower(), repo_key.lower())
@@ -267,16 +266,15 @@ def normalize_named(sources, *, selected_destination=None):
             if existing_identity is not None and existing_identity != ov_identity:
                 raise ValueError('conflicting destination')
             dest_seen[dest_key] = ov_identity
-    return result
+    return by_dest, destination
 
 
-def parse_manifest(sources, *, selected_destination=None):
-    """Validate every source and its pinned relocation mapping before any worker starts."""
-    named = isinstance(sources, dict)
-    if named:
-        sources = normalize_named(sources, selected_destination=selected_destination)
-    if not isinstance(sources, list) or (not named and not sources):
-        raise ValueError('invalid source manifest')
+def normalize_named(sources, *, selected_destination=None):
+    by_dest, destination = _normalize_named_by_destination(sources, selected_destination=selected_destination)
+    return by_dest[destination]
+
+
+def _validate_manifest_items(sources, *, named):
     entries, identities, destinations, legacy_identities = [], set(), set(), set()
     for item in sources:
         if isinstance(item, str):
@@ -334,6 +332,21 @@ def parse_manifest(sources, *, selected_destination=None):
         destinations.update(names)
         entries.append(entry)
     return entries
+
+
+def parse_manifest(sources, *, selected_destination=None):
+    """Validate every source and its pinned relocation mapping before any worker starts."""
+    if isinstance(sources, dict):
+        by_dest, destination = _normalize_named_by_destination(sources, selected_destination=selected_destination)
+        selected_entries = []
+        for dest_name, items in by_dest.items():
+            dest_entries = _validate_manifest_items(items, named=True)
+            if dest_name == destination:
+                selected_entries = dest_entries
+        return selected_entries
+    if not isinstance(sources, list) or not sources:
+        raise ValueError('invalid source manifest')
+    return _validate_manifest_items(sources, named=False)
 
 
 def verify_source_pin(identity, metadata, expected_id):
@@ -503,7 +516,11 @@ def main(argv=None):
             parse_asset_max_bytes(args.asset_max_bytes)
         if args.gitlab_token_file is not None:
             os.environ['MIRROR_GITLAB_TOKEN'] = read_owner_secret(args.gitlab_token_file, 'GitLab token')
-        selected_destination = args.destination or os.environ.get('MIRROR_DESTINATION') or None
+        from repo_mirror.authentications import resolve_selected_destination
+        selected_destination = resolve_selected_destination(
+            args.destination,
+            os.environ.get('MIRROR_DESTINATION'),
+        )
         with open(args.config, encoding='utf-8') as stream:
             configured = json.load(stream, object_pairs_hook=unique_pairs)
         entries = parse_manifest(configured, selected_destination=selected_destination)
@@ -599,6 +616,8 @@ def main(argv=None):
         # helper signatures unchanged for callers that do not configure it.
         wipe_thresholds = WipeThresholds.from_config(threshold_config) if threshold_config is not None else None
         sync_options = {'wipe_thresholds': wipe_thresholds} if wipe_thresholds is not None else {}
+        if selected_dest_name is not None:
+            sync_options['selected_destination'] = selected_dest_name
         for identity in requested:
             entry = mappings.get(identity)
             lock_targets = ([entry['destination_name'], entry.get('legacy_destination_name', entry['destination_name'])] if entry else [identity])
@@ -689,7 +708,7 @@ def _source_url(identity, entry):
     return identity if identity.startswith('https://') else 'https://github.com/' + identity
 
 
-def resolve_relocation(configured, identity, metadata, port, owner, secret):
+def resolve_relocation(configured, identity, metadata, port, owner, secret, *, selected_destination=None):
     """Validate a live pinned move; return (effective entry, canonical identity, report).
 
     The destination keeps its configured name so the worker can keep mirroring
@@ -697,7 +716,7 @@ def resolve_relocation(configured, identity, metadata, port, owner, secret):
     Publication of the signed candidate is the scheduler's job, never the worker's.
     """
     from repo_mirror.forgejo_automatic_transition import prepare_source_transition
-    entries = parse_manifest(configured)
+    entries = parse_manifest(configured, selected_destination=selected_destination)
     indexes = [index for index, item in enumerate(entries) if item['identity'] == identity]
     failure = ValueError('source relocation requires durable migration state and authoritative config publication')
     if len(indexes) != 1:
@@ -705,8 +724,10 @@ def resolve_relocation(configured, identity, metadata, port, owner, secret):
     index = indexes[0]
     current = entries[index]
     try:
-        candidate = prepare_source_transition(configured, index, metadata, port, owner, secret)
-        moved = parse_manifest(candidate)[index]
+        candidate = prepare_source_transition(
+            configured, index, metadata, port, owner, secret,
+            selected_destination=selected_destination)
+        moved = parse_manifest(candidate, selected_destination=selected_destination)[index]
     except ValueError:
         raise failure from None
     if moved['url'] == current['url'] or 'legacy_identity' not in moved:
@@ -718,7 +739,7 @@ def resolve_relocation(configured, identity, metadata, port, owner, secret):
 
 
 def _sync_requested(args, requested, dest, token, local_token, secret, journal_dir, *, mappings=None, configured=None,
-                    wipe_thresholds=None):
+                    wipe_thresholds=None, selected_destination=None):
     failures = []
     inactive_count = 0
     for identity in requested:
@@ -771,7 +792,8 @@ def _sync_requested(args, requested, dest, token, local_token, secret, journal_d
                     # authoritative configuration write, so report it instead of
                     # failing closed and mirror into the existing destination.
                     entry, identity, relocation = resolve_relocation(
-                        configured, identity, metadata, args.port, args.owner, secret)
+                        configured, identity, metadata, args.port, args.owner, secret,
+                        selected_destination=selected_destination)
                     name = entry['destination_name']
                     recovery_identity = entry['legacy_identity']
                     source, source_token, src, source_name = source_pipeline(entry['url'], token)

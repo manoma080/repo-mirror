@@ -294,6 +294,7 @@ SAFE_ERROR_MESSAGES = frozenset(
         "default_destination is required when multiple destinations are declared",
         "unknown default_destination",
         "unknown selected destination",
+        "conflicting destination selection",
         "at least one destination mirror is required",
         "mirror destination is not declared",
         "at least one destination profile is required",

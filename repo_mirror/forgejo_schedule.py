@@ -231,6 +231,14 @@ def _build_auto_discovery_source_client(args):
     return source_client
 
 
+def _bind_migration_destination(transaction, selected_destination):
+    if transaction is not None:
+        transaction.selected_destination = selected_destination
+        if hasattr(transaction, 'policy'):
+            transaction.policy.selected_destination = selected_destination
+    return transaction
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -272,11 +280,16 @@ def main(argv=None):
         inputs = None if raw_dispatch is None else json.loads(raw_dispatch, object_pairs_hook=unique_pairs)
         if raw_dispatch is not None and not isinstance(inputs, dict):
             raise ValueError('invalid manual dispatch')
-        selected_destination = (
-            args.destination
-            or os.environ.get('MIRROR_DESTINATION')
-            or (inputs.get('destination') if isinstance(inputs, dict) and isinstance(inputs.get('destination'), str) else None)
-            or None
+        manual_destination = None
+        if isinstance(inputs, dict) and 'destination' in inputs and inputs['destination'] is not None:
+            if not isinstance(inputs['destination'], str):
+                raise ValueError('invalid manual dispatch')
+            manual_destination = inputs['destination'] or None
+        from repo_mirror.authentications import resolve_selected_destination
+        selected_destination = resolve_selected_destination(
+            args.destination,
+            os.environ.get('MIRROR_DESTINATION'),
+            manual_destination,
         )
         if args.asset_max_bytes is not None:
             parse_asset_max_bytes(args.asset_max_bytes)
@@ -326,6 +339,8 @@ def main(argv=None):
                     raise ValueError('destination account type mismatch')
             if 'account_type' in settings and (settings['account_type'] == 'organization') != args.organization:
                 raise ValueError('destination account type mismatch')
+            from repo_mirror.authentications import resolve_destination_credentials
+            resolve_destination_credentials(sources, selected_dest_name)
         entries = parse_manifest(worker_manifest, selected_destination=selected_destination) if not groups or worker_manifest.get('repositories') else []
         if isinstance(worker_manifest, dict):
             entries = _filter_retained_group_entries(entries, groups)
@@ -397,7 +412,10 @@ def main(argv=None):
                     if args.forgejo_config_repo:
                         from repo_mirror.forgejo_control_config import ForgejoFile
                         from repo_mirror.forgejo_failure_remote import session
-                        transaction = forgejo_migration.build_migration(args, secret)
+                        transaction = _bind_migration_destination(
+                            forgejo_migration.build_migration(args, secret),
+                            selected_destination,
+                        )
                         if transaction.cas.read() != manifest_bytes:
                             raise ValueError('configuration changed since fetch')
                         recorded = transaction.store.pending()
@@ -453,7 +471,11 @@ def main(argv=None):
                     # Build lazily: an ordinary batch must not require the
                     # configuration-publication credentials.
                     migration = forgejo_migration.DeferredMigration(
-                        lambda: forgejo_migration.build_migration(args, secret))
+                        lambda: _bind_migration_destination(
+                            forgejo_migration.build_migration(args, secret),
+                            selected_destination,
+                        )
+                    )
                 resumed: list = []
                 published = None
                 if recorded:
@@ -482,7 +504,10 @@ def main(argv=None):
                     def _recovery_store():
                         nonlocal transaction
                         if transaction is None:
-                            transaction = forgejo_migration.build_migration(args, secret)
+                            transaction = _bind_migration_destination(
+                                forgejo_migration.build_migration(args, secret),
+                                selected_destination,
+                            )
                         if transaction is None:
                             return None
                         return CASConfigStore(transaction.cas)
@@ -490,6 +515,12 @@ def main(argv=None):
                     destination_api = getattr(getattr(transaction, 'destination', None), 'api', None)
                     if destination_api is None:
                         destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                    if isinstance(sources, dict) and selected_dest_name is not None:
+                        from repo_mirror.authentications import resolve_destination_credentials
+                        dest_creds = resolve_destination_credentials(sources, selected_dest_name)
+                        if dest_creds is not None:
+                            destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                            destination_api.token = lambda _t=dest_creds['token']: _t
                     try:
                         github_token = _resolve_github_source_token(args)
                         recreate_result = recover_recreated_sources(
@@ -503,6 +534,7 @@ def main(argv=None):
                             ),
                             _forgejo_git_credentials(destination_api, github_token),
                             github_metadata_token=github_token,
+                            profile=selected_dest_name,
                             use_graphql=sources.get(GRAPHQL_CONFIG_KEY, True) if isinstance(sources, dict) else True,
                             selected_urls=selected,
                             stream=sys.stdout,
@@ -604,7 +636,10 @@ def main(argv=None):
                         from repo_mirror.forgejo_git import LocalForgejoAPI
                         from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
                         if transaction is None:
-                            transaction = forgejo_migration.build_migration(args, secret)
+                            transaction = _bind_migration_destination(
+                                forgejo_migration.build_migration(args, secret),
+                                selected_destination,
+                            )
                         if transaction is None:
                             raise ValueError('auto-discovery onboarding requires authoritative management configuration')
                         from repo_mirror.authentications import resolve_destination_credentials, select_destination
@@ -614,6 +649,7 @@ def main(argv=None):
                         if isinstance(sources, dict) and selected_dest_name is not None:
                             dest_creds = resolve_destination_credentials(sources, selected_dest_name)
                             if dest_creds is not None:
+                                destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
                                 destination_api.token = lambda _t=dest_creds['token']: _t
                         source_client = _build_auto_discovery_source_client(args)
                         onboarding_result = onboard_auto_discoveries_forgejo(

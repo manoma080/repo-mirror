@@ -563,7 +563,19 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
             ov = next((v for k, v in effective_rule['overrides'].items() if k.lower() == name.lower()), None)
             mirror = matched.entry['mirrors'].get(profile)
             if mirror is None:
-                pass
+                conflicts.append(
+                    IdentityConflict(
+                        source_type=effective_rule['type'],
+                        base_url=effective_rule['base_url'],
+                        owner=effective_rule['owner'],
+                        name=name,
+                        pinned_id=pinned_id,
+                        discovered_id=source_id,
+                        reason='cannot adopt a repository without a pinned destination id',
+                    )
+                )
+                handled_entry_ids.add(id(matched.entry))
+                continue
             else:
                 configured_name = mirror.get('name')
                 if (ov is not None and 'name' in ov) or (configured_name is not None and configured_name != derived_name):

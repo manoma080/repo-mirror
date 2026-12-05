@@ -75,40 +75,42 @@ def main(argv=None):
     token, owner = os.environ.get("GH_TOKEN"), os.environ.get("DESTINATION_OWNER")
     app_id = os.environ.get("MIRROR_APP_ID")
     private_key = os.environ.get("MIRROR_APP_PRIVATE_KEY")
-    if (
-        (not token and not (app_id and private_key))
-        or not owner
-        or not NAME.fullmatch(owner)
-        or owner in (".", "..")
-    ):
-        raise ValueError("GH_TOKEN and valid DESTINATION_OWNER are required")
-    selected_destination = os.environ.get("MIRROR_DESTINATION") or None
-    with open(args.config, 'rb') as f:
-        from repo_mirror.config_json import unique_pairs
-        config_bytes = f.read()
-        raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
-    config = normalize_config(raw_config, selected_destination=selected_destination)
-    selected_dest_name = config['selected_destination']
-    if 'destination_profile' in config:
-        from repo_mirror.destination_profile import validate_runtime
-        validate_runtime(
-            config['destination_profile'],
-            'github',
-            'https://github.com',
-            owner,
-            authentications=raw_config.get('authentications'),
-            has_authentications=('authentications' in raw_config),
-        )
-    environment_type = os.environ.get("DESTINATION_ACCOUNT_TYPE") or None
-    if environment_type is not None and environment_type != config['account_type']:
-        raise ValueError("destination account type mismatch")
-    account_type = environment_type or config['account_type']
-    if account_type not in ("personal", "organization"):
-        raise ValueError("account_type must be personal or organization")
-    src_token = AppTokenProvider(app_id or "", private_key, owner, account_type) if (app_id or private_key) else token
-    from repo_mirror.authentications import resolve_destination_credentials
-    dest_creds = resolve_destination_credentials(raw_config, selected_dest_name)
-    os.environ.pop("MIRROR_APP_PRIVATE_KEY", None)
+    try:
+        if (
+            (not token and not (app_id and private_key))
+            or not owner
+            or not NAME.fullmatch(owner)
+            or owner in (".", "..")
+        ):
+            raise ValueError("GH_TOKEN and valid DESTINATION_OWNER are required")
+        selected_destination = os.environ.get("MIRROR_DESTINATION") or None
+        with open(args.config, 'rb') as f:
+            from repo_mirror.config_json import unique_pairs
+            config_bytes = f.read()
+            raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
+        config = normalize_config(raw_config, selected_destination=selected_destination)
+        selected_dest_name = config['selected_destination']
+        if 'destination_profile' in config:
+            from repo_mirror.destination_profile import validate_runtime
+            validate_runtime(
+                config['destination_profile'],
+                'github',
+                'https://github.com',
+                owner,
+                authentications=raw_config.get('authentications'),
+                has_authentications=('authentications' in raw_config),
+            )
+        environment_type = os.environ.get("DESTINATION_ACCOUNT_TYPE") or None
+        if environment_type is not None and environment_type != config['account_type']:
+            raise ValueError("destination account type mismatch")
+        account_type = environment_type or config['account_type']
+        if account_type not in ("personal", "organization"):
+            raise ValueError("account_type must be personal or organization")
+        src_token = AppTokenProvider(app_id or "", private_key, owner, account_type) if (app_id or private_key) else token
+        from repo_mirror.authentications import resolve_destination_credentials
+        dest_creds = resolve_destination_credentials(raw_config, selected_dest_name)
+    finally:
+        os.environ.pop("MIRROR_APP_PRIVATE_KEY", None)
     if dest_creds is not None:
         dest_token = AppTokenProvider(dest_creds['app_id'], dest_creds['private_key'], owner, account_type)
     else:
@@ -215,6 +217,7 @@ def main(argv=None):
                 GitHubDestinationOnboardingAdapter(dst, owner, account_type),
                 {"https://github.com": ("x-access-token", src_token)},
                 github_metadata_token=src_token,
+                profile=selected_dest_name,
                 use_graphql=config.get(GRAPHQL_CONFIG_KEY, True),
                 selected_urls=selected_urls,
             )
