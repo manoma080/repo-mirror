@@ -2216,6 +2216,88 @@ class AdoptionTests(unittest.TestCase):
         self.assertEqual(len(res.conflicts), 1)
         self.assertIn("conflicts=1 adopted=0", stream.getvalue())
 
+    def test_cli_recreate_recovery_runs_before_onboarding_for_shared_owner(self):
+        from contextlib import redirect_stderr
+
+        from repo_mirror import cli
+        from repo_mirror.source_recreate_recovery import LineageCheckResult
+
+        doc = _base_doc(
+            [{"url": "https://github.com/Alice", "destination_name_prefix": "mirror-alice", "id": 1}],
+            repositories=[
+                {
+                    "source": {"url": "https://github.com/Alice/explicit", "id": 101},
+                    "mirrors": {"main": {"id": 5001}},
+                }
+            ],
+        )
+        raw = _encode(doc)
+        store = FakeStore(raw)
+        src = FakeSourceAPI(
+            routes={
+                "https://api.github.com/users/Alice": {"id": 1, "login": "Alice", "type": "User"},
+                "https://api.github.com/repos/Alice/explicit": {
+                    "id": 202,
+                    "name": "explicit",
+                    "full_name": "Alice/explicit",
+                    "clone_url": "https://github.com/Alice/explicit.git",
+                    "html_url": "https://github.com/Alice/explicit",
+                    "default_branch": "main",
+                },
+            },
+            pages_routes={
+                "https://api.github.com/users/Alice/repos?type=owner": [
+                    {
+                        "id": 202,
+                        "name": "explicit",
+                        "full_name": "Alice/explicit",
+                        "clone_url": "https://github.com/Alice/explicit.git",
+                        "private": False,
+                    }
+                ]
+            },
+        )
+        dst = FakeDestinationAPI(
+            existing={
+                "mirror-alice-explicit": {
+                    "id": 5001,
+                    "name": "mirror-alice-explicit",
+                    "full_name": "dest/mirror-alice-explicit",
+                    "private": True,
+                    "description": "[repo-mirror: github:https://github.com/Alice/explicit]",
+                    "default_branch": "main",
+                }
+            }
+        )
+        mirrored = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.json")
+            with open(cfg_path, "wb") as f:
+                f.write(raw)
+            env = {
+                "GH_TOKEN": "tok",
+                "DESTINATION_OWNER": "dest",
+                "MIRROR_TIMESTAMP_SECRET": "synthetic-test-only-secret",
+            }
+            stderr = io.StringIO()
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(cli, "SourceAPI", return_value=src),
+                patch.object(cli, "API", side_effect=[FakeSourceAPI(), dst]),
+                patch("repo_mirror.github_migration.store_from_environment", return_value=store),
+                patch("repo_mirror.github_migration.transaction_from_environment", return_value=None),
+                patch(
+                    "repo_mirror.source_recreate_recovery.check_commit_lineage",
+                    return_value=LineageCheckResult(True),
+                ),
+                patch.object(cli, "mirror_repository", side_effect=lambda s, n, *a, **kw: mirrored.append(n)),
+                redirect_stderr(stderr),
+            ):
+                cli.main(["--config", cfg_path])
+        self.assertEqual(mirrored, ["explicit"])
+        self.assertIn("conflicts=0 adopted=0", stderr.getvalue())
+        self.assertIn("recovered=1", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ Each run mirrors branches, tags, releases, and release files, and creates new mi
 - **No destination deletion.** Removing a source from the manifest never deletes its mirror.
 - **No atomic sync.** A failure mid-run can leave partial ref or release updates that need inspection before retrying.
 - **Partial release selection after initialization.** After the first full copy, later runs only check the first listed release, the latest release, missing releases, visible drafts, pending releases, and previously failed releases.
-- **Refs-only wipe archive.** If a destructive rewrite triggers a **wipe archive** (a private backup repository created before force-updating), that archive holds Git refs and reachable objects only—not releases, assets, or LFS.
+- **Refs-only wipe archive.** If a destructive rewrite triggers a **wipe archive** (a private backup repository created before force-updating), that archive holds Git refs and reachable objects only—not releases, assets, or LFS. (By contrast, recreate/adoption archives rename the existing mirror intact.)
 - **No source release timestamps.** Destinations set their own release timestamps; source timestamps are not copied.
 - **Some file checks download bytes.** When a source or destination lacks a trusted SHA-256 digest, the runner downloads release files to compare bytes.
 
@@ -88,6 +88,7 @@ Minimal valid starter `config.json` for a GitHub source into a personal GitHub m
 List each source repository and its single mirror route.
 Default mirror names are `mirror-<owner>-<repo>` on GitHub and `<repo>` for explicit entries on Forgejo (`auto_discoveries`-inducted Forgejo entries default to `mirror-<owner>-<repo>`, and nested GitLab owners replace `/` with `-`); visibility defaults to `"private"`.
 Optional positive integer `id` fields pin source and destination identities.
+On the GitHub runner with an authoritative management store, if a pinned GitHub source is deleted (HTTP 404 on its pinned `source.id`) and recreated at the same URL with shared commit lineage and a pinned `mirrors.<profile>.id`, the runner automatically archives the old mirror, creates a fresh destination, and re-pins both IDs before mirroring.
 For explicit GitLab entries, the GitHub runner requires **both** `source.id` and `mirrors.<profile>.id` pins (and rejects unconfigured one-time GitLab URLs), whereas the Forgejo runner requires `source.id` only (and allows one-time `gitlab.com` manual dispatch via runtime lookup). Find a GitLab project's numeric ID under **Settings → General** or via `GET /api/v4/projects/<url-encoded-path>`.
 Set `"ignore_releases": true` on a mirror entry to copy branches and tags only.
 
@@ -171,7 +172,7 @@ See [docs/operations.md](docs/operations.md#wipe-protection-and-large-repository
 
 - **Schedules:** The GitHub workflow runs every 3 hours (UTC). GitHub disables scheduled workflows in public repositories after 60 days of inactivity.
 - **Manual runs:** Both workflows accept six inputs (`input_01_*`..`input_06_*` on Forgejo): `source_urls` (comma-separated exact HTTPS URLs; blank mirrors everything; owner URLs are accepted on GitHub only, not Forgejo), `add_to_config`, `destination_name` (one repository URL only), `visibility` (new destinations only), `remove_from_config` (updates config only; never deletes mirrors), and `ignore_releases`.
-- **Failures and retries:** A failed repository or release does not stop the rest of the batch. Failed uploads are recorded as hashed entries in `failures.json` (or per-destination Forgejo retry journals) and retried on the next run.
+- **Failures and retries:** A failed repository or release does not stop the rest of the batch. Failed uploads are recorded as hashed entries in `failures.json` (or per-destination Forgejo retry journals) and retried on the next run. Explicit source-recreate recoveries emit `source recreated source_id=... new_id=... archive=...` and append `recovered=N` to the batch summary when `N > 0`.
 - **Inactive sources:** Completed repositories with no commit, tag, or release activity for 365 days (configurable via `--inactive-after-days` when invoking `mirror.py` or `forgejo_sync.py` directly; `0` disables) are reported as warnings.
 - **Where to look:**
   - [docs/operations.md](docs/operations.md) — release selection, markers and resume, file checks, asset retries, wipe protection, large-repo seeding, secret setup, local development, and limits.

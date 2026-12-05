@@ -133,3 +133,25 @@ class LogSecretsTests(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(mirror.safe_label(value), "[redacted]")
+
+    def test_recreate_recovery_safe_error_messages_and_archive_label(self):
+        from repo_mirror.logging_utils import error_detail
+
+        messages = (
+            "recreated source requires pinned destination id; manual re-pin required",
+            "recreated source with legacy binding requires manual reconciliation",
+            "recreated source destination identity mismatch",
+            "recreated source destination missing; manual re-pin required",
+            "recreated source has no default branch; manual re-pin required",
+            "recreated source has no shared commit lineage; manual re-pin required",
+            "recreated source lineage check failed; manual re-pin required",
+            "recreated source archive name already exists",
+            "recreated source destination rename verification failed",
+            "recreated source publication failed; archived destination left in place; reconcile manually",
+        )
+        for message in messages:
+            with self.subTest(message=message):
+                self.assertEqual(error_detail(RuntimeError(message)), message)
+
+        archive = archive_name("mirror-alice-demo", "20261205T010203Z")
+        self.assertEqual(mirror.safe_label(archive), archive)
