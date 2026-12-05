@@ -520,12 +520,27 @@ def mirror_repository(source, name, owner, src, dst, token, account_type="organi
                 break
             time.sleep(0.25 * (attempt + 1))
             actual = dst.request("GET", target).get("default_branch")
-        # Only an observed empty destination can have its default selected by
-        # the first push, and the selection must be among those pushed branches.
-        # A destination that is still empty has no earlier default to protect, so
-        # a default chosen by our own push is not a change made elsewhere.
+        # On the first push to an empty destination, GitHub can briefly serve
+        # the account's placeholder default branch before reflecting the pushed
+        # branch. Re-read while the observed string is not among the pushed refs
+        # so a stale placeholder converges before we decide whether to PATCH.
+        if initial_refs is not None:
+            for attempt in range(5):
+                if not isinstance(actual, str) or "refs/heads/" + actual in initial_refs:
+                    break
+                time.sleep(0.25 * (attempt + 1))
+                actual = dst.request("GET", target).get("default_branch")
+        # Only an observed empty destination (`initial_refs is not None`) can
+        # have its default selected by the first push. When `expected_default`
+        # was `None` (no ref existed before the push), a placeholder default
+        # carries no ref and there is no earlier default to protect, so it is
+        # exempt from the change guard. Residual risk: a third party creating a
+        # branch and setting it default inside the sub-second window after our
+        # atomic first push is still not detected by this guard; it is caught on
+        # the next run.
         selected_on_first_push = initial_refs is not None and (
             actual is None
+            or expected_default is None
             or (isinstance(actual, str) and "refs/heads/" + actual in initial_refs)
         )
         if actual != expected_default and not selected_on_first_push:
