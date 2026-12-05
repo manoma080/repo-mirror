@@ -84,8 +84,8 @@ MIGRATION_REASONS = frozenset({
 })
 
 
-def validate_sources(sources):
-    parse_manifest(sources)
+def validate_sources(sources, *, selected_destination=None):
+    parse_manifest(sources, selected_destination=selected_destination)
 
 
 def parse_relocation(raw):
@@ -231,6 +231,27 @@ def _build_auto_discovery_source_client(args):
     return source_client
 
 
+def _bind_migration_destination(transaction, selected_destination, manifest=None):
+    if transaction is not None:
+        transaction.selected_destination = selected_destination
+        if hasattr(transaction, 'policy'):
+            transaction.policy.selected_destination = selected_destination
+        if isinstance(manifest, dict):
+            from repo_mirror.authentications import resolve_destination_credentials, select_destination
+            dest_name = select_destination(manifest, selected_destination)
+            dest_creds = resolve_destination_credentials(manifest, dest_name)
+            if dest_creds is not None:
+                if dest_creds.get('type') != 'forgejo-token' or not dest_creds.get('token'):
+                    raise ValueError('invalid authentication configuration')
+                dest_api = getattr(getattr(transaction, 'destination', None), 'api', None)
+                if dest_api is None:
+                    raise ValueError('destination authentication could not be resolved')
+                dest_api.token = lambda _t=dest_creds['token']: _t
+        elif selected_destination is not None:
+            raise ValueError('destination authentication could not be resolved')
+    return transaction
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -260,6 +281,7 @@ def main(argv=None):
     parser.add_argument('--config-account-type', default='personal', choices=['personal', 'organization'])
     parser.add_argument('--forgejo-config-repo', metavar='OWNER/NAME')
     parser.add_argument('--forgejo-config-id', type=int)
+    parser.add_argument('--destination', default=None, help='selected destination profile name')
     args = parser.parse_args(argv)
     try:
         if (bool(args.forgejo_config_repo) != (args.forgejo_config_id is not None)
@@ -271,6 +293,17 @@ def main(argv=None):
         inputs = None if raw_dispatch is None else json.loads(raw_dispatch, object_pairs_hook=unique_pairs)
         if raw_dispatch is not None and not isinstance(inputs, dict):
             raise ValueError('invalid manual dispatch')
+        manual_destination = None
+        if isinstance(inputs, dict) and 'destination' in inputs and inputs['destination'] is not None:
+            if not isinstance(inputs['destination'], str):
+                raise ValueError('invalid manual dispatch')
+            manual_destination = inputs['destination'] or None
+        from repo_mirror.authentications import resolve_selected_destination
+        selected_destination = resolve_selected_destination(
+            args.destination,
+            os.environ.get('MIRROR_DESTINATION'),
+            manual_destination,
+        )
         if args.asset_max_bytes is not None:
             parse_asset_max_bytes(args.asset_max_bytes)
         manifest_bytes = Path(args.manifest).read_bytes()
@@ -284,13 +317,13 @@ def main(argv=None):
             from repo_mirror.gitlab_onboarding_forgejo import translate_groups, validate_groups
             validate_groups(groups)
             if set(sources) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
-                               WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'} or not has_authority or args.asset_max_bytes is None:
+                               WIPE_DETECTION_KEY, 'authentications', 'default_destination'} != {'destinations', 'repositories', 'groups'} or not has_authority or args.asset_max_bytes is None:
                 raise ValueError('group onboarding requires authoritative config and asset limit')
-            validate_sources(sources)
+            validate_sources(sources, selected_destination=selected_destination)
             worker_manifest = {k: v for k, v in sources.items() if k != 'groups'}
         else:
             worker_manifest = sources
-            validate_sources(sources)
+            validate_sources(sources, selected_destination=selected_destination)
         normalized_auto = []
         if auto_discoveries:
             if not has_authority:
@@ -300,16 +333,28 @@ def main(argv=None):
             if args.asset_max_bytes is None and any(
                     rule['type'] == 'gitlab' for rule in normalized_auto):
                 raise ValueError('Forgejo asset byte limit must be configured')
+        selected_dest_name = None
         if isinstance(sources, dict):
-            settings = next(iter(sources['destinations'].values()))
+            from repo_mirror.authentications import select_destination
+            selected_dest_name = select_destination(sources, selected_destination)
+            settings = sources['destinations'][selected_dest_name]
             if 'type' in settings:
                 from repo_mirror.destination_profile import validate_runtime
-                validate_runtime(settings, 'forgejo', f'http://127.0.0.1:{args.port}', args.owner, 'forgejo-home')
+                validate_runtime(
+                    settings,
+                    'forgejo',
+                    f'http://127.0.0.1:{args.port}',
+                    args.owner,
+                    authentications=sources.get('authentications'),
+                    has_authentications=('authentications' in sources),
+                )
                 if args.organization:
                     raise ValueError('destination account type mismatch')
             if 'account_type' in settings and (settings['account_type'] == 'organization') != args.organization:
                 raise ValueError('destination account type mismatch')
-        entries = parse_manifest(worker_manifest) if not groups or worker_manifest.get('repositories') else []
+            from repo_mirror.authentications import resolve_destination_credentials
+            resolve_destination_credentials(sources, selected_dest_name)
+        entries = parse_manifest(worker_manifest, selected_destination=selected_destination) if not groups or worker_manifest.get('repositories') else []
         if isinstance(worker_manifest, dict):
             entries = _filter_retained_group_entries(entries, groups)
         if args.asset_max_bytes is None and any(
@@ -380,7 +425,11 @@ def main(argv=None):
                     if args.forgejo_config_repo:
                         from repo_mirror.forgejo_control_config import ForgejoFile
                         from repo_mirror.forgejo_failure_remote import session
-                        transaction = forgejo_migration.build_migration(args, secret)
+                        transaction = _bind_migration_destination(
+                            forgejo_migration.build_migration(args, secret),
+                            selected_destination,
+                            sources,
+                        )
                         if transaction.cas.read() != manifest_bytes:
                             raise ValueError('configuration changed since fetch')
                         recorded = transaction.store.pending()
@@ -416,15 +465,16 @@ def main(argv=None):
                     if replacement is not None:
                         manifest_bytes = replacement
                     if selected is not None:
+                        from repo_mirror.authentications import select_destination
                         authoritative = json.loads(manifest_bytes, object_pairs_hook=unique_pairs)
                         transient = runtime != authoritative
-                        profile = next(iter(runtime['destinations']))
+                        profile = select_destination(runtime, selected_destination)
                         saved_routes = {(r['source']['url'], r['mirrors'][profile].get('name', r['source']['url'].rsplit('/', 1)[-1]))
-                                        for r in authoritative['repositories']}
+                                        for r in authoritative['repositories'] if profile in r['mirrors']}
                         isolated = {r['source']['url'] for r in runtime['repositories']
-                                    if (r['source']['url'], r['mirrors'][profile].get('name', r['source']['url'].rsplit('/', 1)[-1])) not in saved_routes}
+                                    if profile in r['mirrors'] and (r['source']['url'], r['mirrors'][profile].get('name', r['source']['url'].rsplit('/', 1)[-1])) not in saved_routes}
                         worker_manifest = {k: v for k, v in runtime.items() if k != 'groups'}
-                        entries = [e for e in parse_manifest(worker_manifest) if e['url'] in selected]
+                        entries = [e for e in parse_manifest(worker_manifest, selected_destination=selected_destination) if e['url'] in selected]
                         if len(entries) != len(selected):
                             raise ValueError('manual selection changed')
                         snapshot.write_text(json.dumps(worker_manifest), encoding='utf-8')
@@ -435,7 +485,12 @@ def main(argv=None):
                     # Build lazily: an ordinary batch must not require the
                     # configuration-publication credentials.
                     migration = forgejo_migration.DeferredMigration(
-                        lambda: forgejo_migration.build_migration(args, secret))
+                        lambda: _bind_migration_destination(
+                            forgejo_migration.build_migration(args, secret),
+                            selected_destination,
+                            sources,
+                        )
+                    )
                 resumed: list = []
                 published = None
                 if recorded:
@@ -464,7 +519,11 @@ def main(argv=None):
                     def _recovery_store():
                         nonlocal transaction
                         if transaction is None:
-                            transaction = forgejo_migration.build_migration(args, secret)
+                            transaction = _bind_migration_destination(
+                                forgejo_migration.build_migration(args, secret),
+                                selected_destination,
+                                sources,
+                            )
                         if transaction is None:
                             return None
                         return CASConfigStore(transaction.cas)
@@ -472,6 +531,12 @@ def main(argv=None):
                     destination_api = getattr(getattr(transaction, 'destination', None), 'api', None)
                     if destination_api is None:
                         destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                    if isinstance(sources, dict) and selected_dest_name is not None:
+                        from repo_mirror.authentications import resolve_destination_credentials
+                        dest_creds = resolve_destination_credentials(sources, selected_dest_name)
+                        if dest_creds is not None:
+                            destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                            destination_api.token = lambda _t=dest_creds['token']: _t
                     try:
                         github_token = _resolve_github_source_token(args)
                         recreate_result = recover_recreated_sources(
@@ -485,6 +550,7 @@ def main(argv=None):
                             ),
                             _forgejo_git_credentials(destination_api, github_token),
                             github_metadata_token=github_token,
+                            profile=selected_dest_name,
                             use_graphql=sources.get(GRAPHQL_CONFIG_KEY, True) if isinstance(sources, dict) else True,
                             selected_urls=selected,
                             stream=sys.stdout,
@@ -496,7 +562,8 @@ def main(argv=None):
                                 object_pairs_hook=unique_pairs,
                             )
                             if selected is not None and transient:
-                                profile = next(iter(worker_manifest['destinations']))
+                                from repo_mirror.authentications import select_destination
+                                profile = select_destination(worker_manifest, selected_destination)
                                 next_worker_manifest = copy.deepcopy(worker_manifest)
                                 recovered_by_key = {
                                     (
@@ -525,18 +592,20 @@ def main(argv=None):
                                                 if (
                                                     auth_entry['source']['url'] == src_cfg['url']
                                                     and auth_entry['source'].get('id') == rec.new_id
+                                                    and profile in auth_entry['mirrors']
+                                                    and profile in repo_entry['mirrors']
                                                 ):
                                                     repo_entry['mirrors'][profile]['id'] = auth_entry['mirrors'][profile]['id']
                                                     break
                                 next_entries = _filter_retained_group_entries(
-                                    [e for e in parse_manifest(next_worker_manifest) if e['url'] in selected],
+                                    [e for e in parse_manifest(next_worker_manifest, selected_destination=selected_destination) if e['url'] in selected],
                                     groups,
                                 )
                                 snapshot.write_text(json.dumps(next_worker_manifest), encoding='utf-8')
                             else:
                                 next_worker_manifest = {k: v for k, v in updated_auth.items() if k != 'groups'}
                                 all_entries = _filter_retained_group_entries(
-                                    parse_manifest(next_worker_manifest) if next_worker_manifest['repositories'] else [],
+                                    parse_manifest(next_worker_manifest, selected_destination=selected_destination) if next_worker_manifest['repositories'] else [],
                                     groups,
                                 )
                                 next_entries = (
@@ -583,12 +652,22 @@ def main(argv=None):
                         from repo_mirror.forgejo_git import LocalForgejoAPI
                         from repo_mirror.gitlab_onboarding_forgejo import group_origin_key
                         if transaction is None:
-                            transaction = forgejo_migration.build_migration(args, secret)
+                            transaction = _bind_migration_destination(
+                                forgejo_migration.build_migration(args, secret),
+                                selected_destination,
+                                sources,
+                            )
                         if transaction is None:
                             raise ValueError('auto-discovery onboarding requires authoritative management configuration')
+                        from repo_mirror.authentications import resolve_destination_credentials, select_destination
                         destination_api = getattr(getattr(transaction, 'destination', None), 'api', None)
                         if destination_api is None:
                             destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                        if isinstance(sources, dict) and selected_dest_name is not None:
+                            dest_creds = resolve_destination_credentials(sources, selected_dest_name)
+                            if dest_creds is not None:
+                                destination_api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                                destination_api.token = lambda _t=dest_creds['token']: _t
                         source_client = _build_auto_discovery_source_client(args)
                         onboarding_result = onboard_auto_discoveries_forgejo(
                             manifest_bytes,
@@ -599,15 +678,18 @@ def main(argv=None):
                             organization=args.organization,
                             stream=sys.stdout,
                             emit_group_warnings=False,
+                            selected_destination=selected_destination,
                         )
                         manifest_bytes = onboarding_result.config_bytes
                         expanded = json.loads(manifest_bytes.decode('utf-8'), object_pairs_hook=unique_pairs)
                         worker_manifest = {k: v for k, v in expanded.items() if k != 'groups'}
-                        profile = next(iter(expanded['destinations']))
+                        profile = select_destination(expanded, selected_destination)
                         active_bindings = onboarding_result.active_group_bindings
                         conflicted = conflict_identity_keys(onboarding_result.conflicts)
                         from repo_mirror.source_recreate_recovery import recreate_conflict_key
                         def scheduled_auto(repo):
+                            if profile not in repo['mirrors']:
+                                return False
                             source = repo['source']
                             if conflicted:
                                 kind, base, repo_owner, repo_name = parse_repo_url(
@@ -644,7 +726,7 @@ def main(argv=None):
                                 return bool(repo.get('discovered_by')) or (source.get('url'), source.get('id'), name) in active_bindings
                             return True
                         worker_manifest['repositories'] = [r for r in worker_manifest['repositories'] if scheduled_auto(r)]
-                        entries = parse_manifest(worker_manifest) if worker_manifest['repositories'] else []
+                        entries = parse_manifest(worker_manifest, selected_destination=selected_destination) if worker_manifest['repositories'] else []
                         if args.asset_max_bytes is None and any(
                                 e.get('source_type') == 'gitlab' or e['url'].startswith('https://gitlab.com/') for e in entries):
                             raise ValueError('Forgejo asset byte limit must be configured')
@@ -761,13 +843,19 @@ def main(argv=None):
                                 command.append('--no-dispatch-relocation')
                             if source in isolated:
                                 command.append('--isolated-dispatch-journal')
+                            if selected_dest_name is not None:
+                                command += ['--destination', selected_dest_name]
                             command += ['--source', source]
                             diagnostics = tempfile.TemporaryFile()
                             host = source_host(source)
                             admission.acquire(host)
+                            worker_env = None
+                            if selected_dest_name is not None:
+                                worker_env = {**os.environ, 'MIRROR_DESTINATION': selected_dest_name}
                             try:
                                 process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL,
-                                                           stderr=diagnostics, pass_fds=(lock.fileno(),), start_new_session=True)
+                                                           stderr=diagnostics, pass_fds=(lock.fileno(),), start_new_session=True,
+                                                           env=worker_env)
                             except OSError:
                                 admission.release(host)
                                 diagnostics.close()
@@ -905,7 +993,14 @@ def main(argv=None):
                             print(f'Migration {index}: OK', flush=True)
                 recovered_count = len(recreate_result.recovered) if recreate_result is not None else 0
                 succeeded = max(0, len(entries) - (failures - unmatched_recreate_failures))
+                skipped_count = (
+                    sum(1 for r in worker_manifest.get('repositories', []) if selected_dest_name not in r.get('mirrors', {}))
+                    if isinstance(worker_manifest, dict) and selected_dest_name is not None and selected is None
+                    else 0
+                )
                 summary = f'Batch: {succeeded} succeeded, {failures} failed'
+                if skipped_count:
+                    summary += f', {skipped_count} skipped'
                 if inactive:
                     summary += f', {inactive} inactive'
                 if recovered_count:

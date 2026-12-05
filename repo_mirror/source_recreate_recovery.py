@@ -372,9 +372,10 @@ def recover_recreated_sources(
     """Archive and re-pin explicit GitHub and Forgejo entries deleted and recreated with shared lineage."""
     if stream is None:
         stream = sys.stderr
+    from repo_mirror.authentications import select_destination
     raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
     destination_adapter.validate_config(raw_config)
-    profile = profile or next(iter(raw_config["destinations"]))
+    profile = select_destination(raw_config, profile)
     allow_forgejo_port = bool(destination_adapter.allow_forgejo_port)
 
     selected_set = None
@@ -387,6 +388,8 @@ def recover_recreated_sources(
     candidates = []
     for raw_index, raw_entry in enumerate(raw_config["repositories"]):
         if "discovered_by" in raw_entry:
+            continue
+        if profile not in raw_entry["mirrors"]:
             continue
         source_cfg = raw_entry["source"]
         pinned_id = source_cfg.get("id")

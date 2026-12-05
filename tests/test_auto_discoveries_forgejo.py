@@ -38,7 +38,7 @@ def _encode(doc):
 
 def _base_doc(auto_discoveries=None, repositories=None, *, groups=None, account_type='personal'):
     doc = {
-        'destinations': {'forgejo-home': {'account_type': account_type}},
+        'destinations': {'forgejo-local': {'account_type': account_type}},
         'repositories': list(repositories or []),
     }
     if auto_discoveries is not None:
@@ -216,12 +216,12 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
             [
                 {
                     'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-                    'mirrors': {'forgejo-home': {'id': 21}},
+                    'mirrors': {'forgejo-local': {'id': 21}},
                     'discovered_by': 'https://github.com/Alice',
                 },
                 {
                     'source': {'url': 'https://gitlab.com/org/sub/legacy-proj', 'id': 12},
-                    'mirrors': {'forgejo-home': {'name': 'gitlab-' + ('ab' * 12), 'id': 22}},
+                    'mirrors': {'forgejo-local': {'name': 'gitlab-' + ('ab' * 12), 'id': 22}},
                     'discovered_by': 'https://gitlab.com/org/sub',
                 },
             ],
@@ -242,7 +242,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
                 [
                     {
                         'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-                        'mirrors': {'forgejo-home': {'name': 'mirror-Alice-alpha', 'id': 21}},
+                        'mirrors': {'forgejo-local': {'name': 'mirror-Alice-alpha', 'id': 21}},
                         'discovered_by': 'https://github.com/Alice',
                     }
                 ],
@@ -252,7 +252,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
                 [
                     {
                         'source': {'url': 'https://github.com/Bob/alpha', 'id': 11},
-                        'mirrors': {'forgejo-home': {'name': 'mirror-Alice-alpha', 'id': 21}},
+                        'mirrors': {'forgejo-local': {'name': 'mirror-Alice-alpha', 'id': 21}},
                         'discovered_by': 'https://github.com/Alice',
                     }
                 ],
@@ -262,7 +262,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
                 [
                     {
                         'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-                        'mirrors': {'forgejo-home': {'name': 'wrong-name', 'id': 21}},
+                        'mirrors': {'forgejo-local': {'name': 'wrong-name', 'id': 21}},
                         'discovered_by': 'https://github.com/Alice',
                     }
                 ],
@@ -272,7 +272,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
                 [
                     {
                         'source': {'url': 'https://github.com/Other/one', 'id': 11},
-                        'mirrors': {'forgejo-home': {'name': 'shared', 'id': 21}},
+                        'mirrors': {'forgejo-local': {'name': 'shared', 'id': 21}},
                     }
                 ],
             ),
@@ -294,7 +294,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
             [
                 {
                     'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-                    'mirrors': {'forgejo-home': {'name': 'pref-alpha', 'id': 21}},
+                    'mirrors': {'forgejo-local': {'name': 'pref-alpha', 'id': 21}},
                     'discovered_by': 'https://github.com/Alice',
                 }
             ],
@@ -313,7 +313,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
             secret,
         )
         self.assertEqual(same_owner['repositories'][0]['discovered_by'], 'https://github.com/Alice')
-        self.assertEqual(same_owner['repositories'][0]['mirrors']['forgejo-home']['name'], 'pref-beta')
+        self.assertEqual(same_owner['repositories'][0]['mirrors']['forgejo-local']['name'], 'pref-beta')
         parse_manifest(same_owner)
 
         cross_owner = prepare_source_transition(
@@ -330,7 +330,7 @@ class ForgejoSchemaAndTransitionTests(unittest.TestCase):
             secret,
         )
         self.assertNotIn('discovered_by', cross_owner['repositories'][0])
-        self.assertEqual(cross_owner['repositories'][0]['mirrors']['forgejo-home']['name'], 'pref-alpha')
+        self.assertEqual(cross_owner['repositories'][0]['mirrors']['forgejo-local']['name'], 'pref-alpha')
         parse_manifest(cross_owner)
 
 
@@ -440,13 +440,13 @@ class ForgejoOnboardingEndToEndTests(unittest.TestCase):
 
         published = json.loads(res.config_bytes)
         self.assertEqual(published['auto_discoveries'][0]['id'], 1234)
-        by_name = {entry['mirrors']['forgejo-home']['name']: entry for entry in published['repositories']}
-        self.assertEqual(by_name['mirror-Alice-alpha']['mirrors']['forgejo-home']['visibility'], 'public')
+        by_name = {entry['mirrors']['forgejo-local']['name']: entry for entry in published['repositories']}
+        self.assertEqual(by_name['mirror-Alice-alpha']['mirrors']['forgejo-local']['visibility'], 'public')
         self.assertFalse(api.repos['mirror-alice-alpha']['private'])
-        self.assertEqual(by_name['custom-beta']['mirrors']['forgejo-home']['visibility'], 'private')
-        self.assertTrue(by_name['custom-beta']['mirrors']['forgejo-home']['ignore_releases'])
+        self.assertEqual(by_name['custom-beta']['mirrors']['forgejo-local']['visibility'], 'private')
+        self.assertTrue(by_name['custom-beta']['mirrors']['forgejo-local']['ignore_releases'])
         self.assertTrue(api.repos['custom-beta']['private'])
-        self.assertEqual(by_name['mirror-Alice-gamma']['mirrors']['forgejo-home']['visibility'], 'private')
+        self.assertEqual(by_name['mirror-Alice-gamma']['mirrors']['forgejo-local']['visibility'], 'private')
         self.assertTrue(api.repos['mirror-alice-gamma']['private'])
         self.assertNotIn('mirror-Alice-skipme', by_name)
 
@@ -503,7 +503,7 @@ class ForgejoOnboardingEndToEndTests(unittest.TestCase):
         )
         res = onboard_auto_discoveries_forgejo(raw, cas, lambda _: src, api, owner='dest', stream=io.StringIO())
         published = json.loads(res.config_bytes)
-        self.assertEqual(published['repositories'][0]['mirrors']['forgejo-home']['visibility'], 'public')
+        self.assertEqual(published['repositories'][0]['mirrors']['forgejo-local']['visibility'], 'public')
         self.assertFalse(api.repos['mirror-team-sub-proj']['private'])
 
     def test_cas_conflict_raises_partial_onboarding_and_refuses_adoption(self):
@@ -547,7 +547,7 @@ class ForgejoOnboardingEndToEndTests(unittest.TestCase):
     def test_zero_discovery_guard(self):
         existing_child = {
             'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-            'mirrors': {'forgejo-home': {'name': 'mirror-Alice-alpha', 'id': 7001, 'visibility': 'private'}},
+            'mirrors': {'forgejo-local': {'name': 'mirror-Alice-alpha', 'id': 7001, 'visibility': 'private'}},
             'discovered_by': 'https://github.com/Alice',
         }
         doc = _base_doc([{'url': 'https://github.com/Alice', 'id': 100}], [existing_child])
@@ -625,7 +625,7 @@ class ForgejoOnboardingEndToEndTests(unittest.TestCase):
         # Even if auto_discoveries uses a prefix matching an explicit/groups entry's destination name:
         existing_group_entry = {
             'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 701},
-            'mirrors': {'forgejo-home': {'name': 'shared-proj', 'id': 9001}},
+            'mirrors': {'forgejo-local': {'name': 'shared-proj', 'id': 9001}},
         }
         collision_doc = _base_doc(
             [{'url': 'https://github.com/Alice', 'id': 100, 'destination_name_prefix': 'shared'}],
@@ -709,7 +709,7 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
     def test_scheduler_runs_onboarding_against_forgejo_control_repo_before_workers(self):
         orphan_child = {
             'source': {'url': 'https://github.com/Alice/gone', 'id': 99},
-            'mirrors': {'forgejo-home': {'name': 'mirror-Alice-gone', 'id': 7001, 'visibility': 'private'}},
+            'mirrors': {'forgejo-local': {'name': 'mirror-Alice-gone', 'id': 7001, 'visibility': 'private'}},
             'discovered_by': 'https://github.com/Alice',
         }
         doc = _base_doc([{'url': 'https://github.com/Alice'}], [orphan_child])
@@ -853,11 +853,11 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
                 [
                     {
                         'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/p', 'id': 42},
-                        'mirrors': {'forgejo-home': {'name': group_name, 'id': 9001}},
+                        'mirrors': {'forgejo-local': {'name': group_name, 'id': 9001}},
                     },
                     {
                         'source': {'url': 'https://github.com/Other/p', 'id': 55},
-                        'mirrors': {'forgejo-home': {'name': 'shared-p', 'id': 9002}},
+                        'mirrors': {'forgejo-local': {'name': 'shared-p', 'id': 9002}},
                     },
                 ],
                 groups=[{'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}],
@@ -914,12 +914,12 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
     def test_scheduler_skips_conflicted_repository_and_continues(self):
         conflicted_child = {
             'source': {'url': 'https://github.com/example-owner/example-app', 'id': 1470348900},
-            'mirrors': {'forgejo-home': {'name': 'mirror-example-owner-example-app', 'id': 7001}},
+            'mirrors': {'forgejo-local': {'name': 'mirror-example-owner-example-app', 'id': 7001}},
             'discovered_by': 'https://github.com/example-owner',
         }
         healthy_child = {
             'source': {'url': 'https://github.com/example-owner/good-repo', 'id': 2001},
-            'mirrors': {'forgejo-home': {'name': 'mirror-example-owner-good-repo', 'id': 7002}},
+            'mirrors': {'forgejo-local': {'name': 'mirror-example-owner-good-repo', 'id': 7002}},
             'discovered_by': 'https://github.com/example-owner',
         }
         doc = _base_doc(
@@ -1061,17 +1061,17 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
             [
                 {
                     'source': {'url': 'https://github.com/Alice/gh-app', 'id': 101},
-                    'mirrors': {'forgejo-home': {'name': 'mirror-Alice-gh-app', 'id': 7001}},
+                    'mirrors': {'forgejo-local': {'name': 'mirror-Alice-gh-app', 'id': 7001}},
                     'discovered_by': 'https://github.com/Alice',
                 },
                 {
                     'source': {'type': 'forgejo', 'url': 'https://codeberg.org/Bob/fj-app', 'id': 102},
-                    'mirrors': {'forgejo-home': {'name': 'mirror-Bob-fj-app', 'id': 7002}},
+                    'mirrors': {'forgejo-local': {'name': 'mirror-Bob-fj-app', 'id': 7002}},
                     'discovered_by': 'https://codeberg.org/Bob',
                 },
                 {
                     'source': {'type': 'gitlab', 'url': 'https://gitlab.com/Team/gl-app', 'id': 103},
-                    'mirrors': {'forgejo-home': {'name': 'mirror-Team-gl-app', 'id': 7003}},
+                    'mirrors': {'forgejo-local': {'name': 'mirror-Team-gl-app', 'id': 7003}},
                     'discovered_by': 'https://gitlab.com/Team',
                 },
             ],
@@ -1142,9 +1142,9 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
 
     def test_forgejo_scheduler_no_authority_fails_closed(self):
         doc = {
-            'destinations': {'forgejo-home': {}},
+            'destinations': {'forgejo-local': {}},
             'repositories': [
-                {'source': {'type': 'forgejo', 'url': 'https://codeberg.org/alice/demo', 'id': 101}, 'mirrors': {'forgejo-home': {'id': 7001}}},
+                {'source': {'type': 'forgejo', 'url': 'https://codeberg.org/alice/demo', 'id': 101}, 'mirrors': {'forgejo-local': {'id': 7001}}},
             ],
         }
         raw = _encode(doc)
@@ -1179,9 +1179,9 @@ class ForgejoScheduleIntegrationTests(unittest.TestCase):
     def test_forgejo_scheduler_no_github_token_skips_github_recreate_sweep(self):
         doc = {
             'graphql': False,
-            'destinations': {'forgejo-home': {}},
+            'destinations': {'forgejo-local': {}},
             'repositories': [
-                {'source': {'url': 'https://github.com/alice/demo', 'id': 101}, 'mirrors': {'forgejo-home': {'id': 7001}}},
+                {'source': {'url': 'https://github.com/alice/demo', 'id': 101}, 'mirrors': {'forgejo-local': {'id': 7001}}},
             ],
         }
         raw = _encode(doc)

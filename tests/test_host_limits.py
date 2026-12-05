@@ -101,6 +101,8 @@ class HostLimitsTests(unittest.TestCase):
 class ConfigPassthroughTests(unittest.TestCase):
     def test_named_github_config_keeps_the_limits(self):
         config = {
+            "authentications": {"mirrorbot": {"type": "github-app", "app_id": {"from_env": "MIRROR_APP_ID"},
+                                              "private_key": {"from_env": "MIRROR_APP_PRIVATE_KEY"}}},
             "host_concurrency_limits": {"github.com": 16, "git.example": 4},
             "destinations": {"github-mirror-owner": {"type": "github", "url": "https://github.com",
                                                   "owner": "dest", "auth": "mirrorbot"}},
@@ -112,6 +114,8 @@ class ConfigPassthroughTests(unittest.TestCase):
 
     def test_named_config_rejects_invalid_limits(self):
         config = {
+            "authentications": {"mirrorbot": {"type": "github-app", "app_id": {"from_env": "MIRROR_APP_ID"},
+                                              "private_key": {"from_env": "MIRROR_APP_PRIVATE_KEY"}}},
             "host_concurrency_limits": {"github.com": 0},
             "destinations": {"github-mirror-owner": {"type": "github", "url": "https://github.com",
                                                   "owner": "dest", "auth": "mirrorbot"}},
@@ -123,11 +127,12 @@ class ConfigPassthroughTests(unittest.TestCase):
 
     def test_forgejo_manifest_accepts_the_limits(self):
         manifest = {
+            "authentications": {"token": {"type": "forgejo-token", "token": {"from_env": "FORGEJO_TOKEN"}}},
             "host_concurrency_limits": {"github.com": 3},
-            "destinations": {"forgejo-home": {"type": "forgejo", "url": "http://127.0.0.1:3000",
+            "destinations": {"forgejo-local": {"type": "forgejo", "url": "http://127.0.0.1:3000",
                                               "owner": "forgejo-owner", "auth": "token"}},
             "repositories": [{"source": {"url": "https://github.com/alice/demo"},
-                              "mirrors": {"forgejo-home": {"name": "mirror-demo"}}}],
+                              "mirrors": {"forgejo-local": {"name": "mirror-demo"}}}],
         }
         entries = parse_forgejo_manifest(manifest)
         self.assertEqual(entries[0]["destination_name"], "mirror-demo")

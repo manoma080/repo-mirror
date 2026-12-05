@@ -282,6 +282,37 @@ SAFE_ERROR_MESSAGES = frozenset(
         "GraphQL pagination exceeded safety limit",
         "GraphQL pagination cycle detected",
         "invalid GraphQL pagination cursor",
+        # Named authentication and destination selection errors.
+        "authentications must be an object",
+        "invalid authentication name",
+        "invalid authentication configuration",
+        "authentications required when destination declares auth",
+        "unknown authentication",
+        "authentication provider mismatch",
+        "github-app authentication requires https://github.com",
+        "forgejo-token authentication requires loopback HTTP URL",
+        "default_destination is required when multiple destinations are declared",
+        "unknown default_destination",
+        "unknown selected destination",
+        "conflicting destination selection",
+        "at least one destination mirror is required",
+        "mirror destination is not declared",
+        "at least one destination profile is required",
+        "invalid destination profile",
+        "destination provider mismatch",
+        "invalid destination owner",
+        "invalid destination auth alias",
+        "invalid destination URL",
+        "destination profile runtime mismatch",
+        "authentication secret environment variable is missing",
+        "authentication secret environment variable is empty",
+        "authentication secret file path must be absolute",
+        "authentication secret file must be owner-only and not a symlink",
+        "authentication secret file is unreadable",
+        "authentication secret file is empty",
+        "authentication secret is invalid",
+        "destination authentication could not be resolved",
+        "duplicate source repository",
     }
 )
 
@@ -453,8 +484,14 @@ def error_detail(exc):
     release_errors = getattr(exc, "release_errors", None)
     if isinstance(exc, RuntimeError) and type(release_errors) in (list, tuple) and release_errors:
         return f"{len(release_errors)} releases failed; first: {error_detail(release_errors[0])}"
-    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in SAFE_ERROR_MESSAGES:
-        return exc.args[0]
+    if len(exc.args) == 1 and type(exc.args[0]) is str:
+        msg = exc.args[0]
+        if msg in SAFE_ERROR_MESSAGES:
+            return msg
+        from repo_mirror.authentications import _AUTH_ERROR_PREFIX
+        match = _AUTH_ERROR_PREFIX.fullmatch(msg)
+        if match and match.group(2) in SAFE_ERROR_MESSAGES:
+            return msg
     for kind in (ValueError, RuntimeError, URLError, OSError, KeyError, TypeError):
         if isinstance(exc, kind):
             return kind.__name__

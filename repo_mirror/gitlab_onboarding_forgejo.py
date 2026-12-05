@@ -197,16 +197,18 @@ def validate_groups(groups):
 
 def onboard(document, source_api, destination_api, cas, owner, *, organization=False, project_factory=GitLabSourceAdapter, active_bindings=None):
     config = json.loads(document.decode('utf-8'), object_pairs_hook=unique_pairs)
+    from repo_mirror.authentications import select_destination, validate_destinations
     from repo_mirror.host_limits import CONFIG_KEY
     from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY
     if not isinstance(config, dict) or set(config) - {CONFIG_KEY, 'auto_discoveries',
-                                                      WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'}:
+                                                      WIPE_DETECTION_KEY, 'authentications', 'default_destination'} != {'destinations', 'repositories', 'groups'}:
         raise ValueError('invalid group manifest')
     validate_groups(config['groups'])
     translate_groups(config)
-    if not isinstance(config['destinations'], dict) or len(config['destinations']) != 1 or not isinstance(config['repositories'], list):
+    validate_destinations(config, 'forgejo', allow_empty_legacy=True)
+    if not isinstance(config['repositories'], list):
         raise ValueError('invalid group manifest')
-    profile = next(iter(config['destinations']))
+    profile = select_destination(config)
     # Fail before destination writes when the snapshot is not authoritative.
     if cas.read() != document:
         raise ValueError('configuration changed')

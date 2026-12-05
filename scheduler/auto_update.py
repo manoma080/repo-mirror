@@ -27,6 +27,21 @@ FORGEJO_SOURCE = re.compile(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9_][A-
 HELPER_PATH_REQUIRED = 'GitHub App helper path is required'
 
 
+def resolve_selected_destination(*choices):
+    values = []
+    for choice in choices:
+        if choice is None or choice == '':
+            continue
+        if not isinstance(choice, str):
+            raise ValueError('unknown selected destination')
+        values.append(choice)
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise ValueError('conflicting destination selection')
+    return values[0]
+
+
 def unique_pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -58,7 +73,35 @@ def valid_source(source, source_type=None):
         return False
 
 
-def valid_profile(settings):
+def _valid_secret_ref(ref):
+    if not isinstance(ref, dict) or len(ref) != 1 or not (set(ref) <= {'from_env', 'from_file'}):
+        return False
+    if 'from_env' in ref:
+        val = ref['from_env']
+        return isinstance(val, str) and bool(val.strip()) and not any(c in val for c in ('\n', '\r', '\x00'))
+    val = ref['from_file']
+    return isinstance(val, str) and bool(val) and os.path.isabs(val) and not any(c in val for c in ('\n', '\r', '\x00'))
+
+
+def _valid_authentications(authentications):
+    if not isinstance(authentications, dict):
+        return False
+    for name, spec in authentications.items():
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9-]*', name) or not isinstance(spec, dict):
+            return False
+        auth_type = spec.get('type')
+        if auth_type == 'forgejo-token':
+            if set(spec) != {'type', 'token'} or not _valid_secret_ref(spec['token']):
+                return False
+        elif auth_type == 'github-app':
+            if set(spec) != {'type', 'app_id', 'private_key'} or not _valid_secret_ref(spec['app_id']) or not _valid_secret_ref(spec['private_key']):
+                return False
+        else:
+            return False
+    return True
+
+
+def valid_profile(settings, *, authentications=None, has_authentications=False):
     """Standalone copy: the fetched checkout is not trusted before validation."""
     if not isinstance(settings, dict) or set(settings) != {'type', 'url', 'owner', 'auth'}:
         return False
@@ -68,9 +111,16 @@ def valid_profile(settings):
         return False
     try:
         u = urlsplit(settings['url'])
-        return bool(u.scheme in ('http', 'https') and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment and u.port != 0)
+        if not (u.scheme in ('http', 'https') and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment and u.port != 0):
+            return False
     except ValueError:
         return False
+    if not has_authentications or not isinstance(authentications, dict) or settings['auth'] not in authentications:
+        return False
+    auth_spec = authentications[settings['auth']]
+    if auth_spec.get('type') != 'forgejo-token':
+        return False
+    return u.scheme == 'http' and u.hostname in ('localhost', '127.0.0.1', '::1')
 
 
 _AUTO_DISCOVERY_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
@@ -294,7 +344,7 @@ def _valid_auto_discoveries(raw_rules):
     return normalized, {r['url']: r for r in normalized}
 
 
-def valid_manifest(sources):
+def valid_manifest(sources, *, selected_destination=None):
     """Validate the entire snapshot before running any downloaded scheduler."""
     named = isinstance(sources, dict)
     rules = []
@@ -303,7 +353,7 @@ def valid_manifest(sources):
         from_groups = 'groups' in sources
         group_ids = set()
         group_owners = set()
-        if from_groups and set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection'} == {'destinations', 'repositories', 'groups'}:
+        if from_groups and set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection', 'authentications', 'default_destination'} == {'destinations', 'repositories', 'groups'}:
             groups = sources['groups']
             if not isinstance(groups, list) or not groups:
                 return False
@@ -341,7 +391,11 @@ def valid_manifest(sources):
             if 'auto_discoveries' not in sources and sources['repositories'] == []:
                 profile = next(iter(sources['destinations']), None) if isinstance(sources['destinations'], dict) else None
                 sources['repositories'] = [{'source': {'url': 'https://github.com/check/check'}, 'mirrors': {profile: {}}}]
-        if set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection'} != {'destinations', 'repositories'}:
+        if set(sources) - {'host_concurrency_limits', 'auto_discoveries', 'wipe_detection', 'authentications', 'default_destination'} != {'destinations', 'repositories'}:
+            return False
+        has_authentications = 'authentications' in sources
+        authentications = sources.get('authentications')
+        if has_authentications and not _valid_authentications(authentications):
             return False
         if 'auto_discoveries' in sources:
             validated_rules = _valid_auto_discoveries(sources['auto_discoveries'])
@@ -354,36 +408,49 @@ def valid_manifest(sources):
                     if ('id' in rule and (r_origin, rule['id']) in group_ids) or (r_origin, rule['owner'].lower()) in group_owners:
                         return False
         profiles, repos = sources['destinations'], sources['repositories']
-        if not isinstance(profiles, dict) or len(profiles) != 1 or not isinstance(repos, list):
+        if not isinstance(profiles, dict) or not profiles or not isinstance(repos, list):
             return False
-        profile, settings = next(iter(profiles.items()))
-        if not isinstance(profile, str) or not profile or not isinstance(settings, dict):
-            return False
-        if 'type' in settings:
-            if not valid_profile(settings):
+        for profile, settings in profiles.items():
+            if not isinstance(profile, str) or not profile or not isinstance(settings, dict):
                 return False
-        elif settings not in ({}, {'account_type': 'personal'}, {'account_type': 'organization'}):
+            if 'type' in settings:
+                if not valid_profile(settings, authentications=authentications, has_authentications=has_authentications):
+                    return False
+            elif settings not in ({}, {'account_type': 'personal'}, {'account_type': 'organization'}):
+                return False
+        if len(profiles) > 1 and 'default_destination' not in sources:
             return False
-        converted = []
+        if 'default_destination' in sources:
+            default_dest = sources['default_destination']
+            if not isinstance(default_dest, str) or not default_dest or default_dest not in profiles:
+                return False
+        if selected_destination is not None and selected_destination != '':
+            if not isinstance(selected_destination, str) or selected_destination not in profiles:
+                return False
+            selected_profile = selected_destination
+        elif 'default_destination' in sources:
+            selected_profile = sources['default_destination']
+        else:
+            selected_profile = next(iter(profiles))
+        converted_by_dest = {dest_name: [] for dest_name in profiles}
         rules_with_generated = set()
+        seen_sources = set()
         for repo in repos:
             if not isinstance(repo, dict) or not {'source', 'mirrors'} <= set(repo) or set(repo) - {'source', 'mirrors', 'discovered_by'}:
                 return False
             source, mirrors = repo['source'], repo['mirrors']
-            if not isinstance(source, dict) or 'url' not in source or set(source) - {'url', 'id', 'type'} or not isinstance(mirrors, dict) or set(mirrors) != {profile}:
+            if not isinstance(source, dict) or 'url' not in source or set(source) - {'url', 'id', 'type'} or not isinstance(mirrors, dict) or not mirrors or not (set(mirrors) <= set(profiles)):
                 return False
             if source.get('type') not in (None, 'github', 'forgejo', 'gitlab'):
                 return False
-            mirror = mirrors[profile]
-            if not isinstance(mirror, dict) or set(mirror) - {'name', 'id', 'legacy', 'visibility', 'ignore_releases'} or not isinstance(source['url'], str):
-                return False
-            if mirror.get('visibility', 'private') not in ('private', 'public') or not isinstance(mirror.get('ignore_releases', False), bool):
-                return False
-            dest_name = mirror.get('name', source['url'].rsplit('/', 1)[-1])
             parsed_repo = _parse_repo_identity(source['url'], source.get('type'))
             if parsed_repo is None:
                 return False
             kind, base, owner, name = parsed_repo
+            identity = (base.lower(), owner.lower(), name.lower())
+            if identity in seen_sources:
+                return False
+            seen_sources.add(identity)
             if 'discovered_by' in repo:
                 discovered_by = repo['discovered_by']
                 if not isinstance(discovered_by, str) or discovered_by not in rules_by_url:
@@ -391,89 +458,64 @@ def valid_manifest(sources):
                 rule = rules_by_url[discovered_by]
                 if kind != rule['type'] or base.lower() != rule['base_url'].lower() or owner.lower() != rule['owner'].lower():
                     return False
-                ov = next((v for k, v in rule['overrides'].items() if k.lower() == name.lower()), None)
-                planned_name = ov['name'] if ov and 'name' in ov else f"{rule['destination_name_prefix']}-{name}"
-                if len(planned_name) > 100 or not _AUTO_DISCOVERY_NAME.fullmatch(planned_name) or planned_name in ('.', '..'):
+            for dest_key_name, mirror in mirrors.items():
+                if not isinstance(mirror, dict) or set(mirror) - {'name', 'id', 'legacy', 'visibility', 'ignore_releases'} or not isinstance(source['url'], str):
                     return False
-                if 'name' in mirror:
-                    if mirror['name'] != planned_name and not (rule['type'] == 'gitlab' and _AUTO_DISCOVERY_GENERATED.fullmatch(mirror['name'])):
-                        return False
-                else:
-                    if _AUTO_DISCOVERY_GENERATED.fullmatch(planned_name):
-                        return False
-                    dest_name = planned_name
-            if 'name' in mirror and isinstance(mirror['name'], str) and _AUTO_DISCOVERY_GENERATED.fullmatch(mirror['name']):
+                if mirror.get('visibility', 'private') not in ('private', 'public') or not isinstance(mirror.get('ignore_releases', False), bool):
+                    return False
+                dest_name = mirror.get('name', source['url'].rsplit('/', 1)[-1])
                 if 'discovered_by' in repo:
-                    rules_with_generated.add(repo['discovered_by'])
-                if kind == 'gitlab':
-                    repo_origin = _origin_key(base)
-                    for rule in rules:
-                        if (
-                            rule['type'] == 'gitlab'
-                            and _origin_key(rule['base_url']) == repo_origin
-                            and rule['owner'].lower() == owner.lower()
-                        ):
-                            rules_with_generated.add(rule['url'])
-            item = {
-                'url': source['url'],
-                'destination_name': dest_name,
-                '_identity': (base.lower(), owner.lower(), name.lower()),
-            }
-            if 'type' in source: item['source_type'] = source['type']
-            if 'id' in source: item['source_id'] = source['id']
-            if 'id' in mirror: item['destination_id'] = mirror['id']
-            if 'legacy' in mirror:
-                legacy = mirror['legacy']
-                if not isinstance(legacy, dict) or set(legacy) != {'url', 'name', 'signature'}:
-                    return False
-                item.update(legacy_url=legacy['url'], legacy_destination_name=legacy['name'], signature=legacy['signature'])
-            converted.append(item)
-        sources = converted
-    if not isinstance(sources, list) or (not named and not sources):
-        return False
-    identities, destinations = set(), set()
-    seen_identities_by_dest = {}
-    for item in sources:
-        item_identity = item.pop('_identity', None) if isinstance(item, dict) else None
-        if isinstance(item, str):
-            url, old = item, item
-            names = {url.rsplit('/', 1)[-1].lower()}
-        elif named and isinstance(item, dict) and set(item) <= {'url', 'destination_name', 'source_id', 'destination_id', 'source_type'} and {'url', 'destination_name'} <= set(item):
-            url = old = item['url']
-            name = item['destination_name']
-            if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or name in ('.', '..') or len(name) > 100:
+                    rule = rules_by_url[repo['discovered_by']]
+                    ov = next((v for k, v in rule['overrides'].items() if k.lower() == name.lower()), None)
+                    planned_name = ov['name'] if ov and 'name' in ov else f"{rule['destination_name_prefix']}-{name}"
+                    if len(planned_name) > 100 or not _AUTO_DISCOVERY_NAME.fullmatch(planned_name) or planned_name in ('.', '..'):
+                        return False
+                    if 'name' in mirror:
+                        if mirror['name'] != planned_name and not (rule['type'] == 'gitlab' and _AUTO_DISCOVERY_GENERATED.fullmatch(mirror['name'])):
+                            return False
+                    else:
+                        if _AUTO_DISCOVERY_GENERATED.fullmatch(planned_name):
+                            return False
+                        dest_name = planned_name
+                if 'name' in mirror and isinstance(mirror['name'], str) and _AUTO_DISCOVERY_GENERATED.fullmatch(mirror['name']):
+                    if 'discovered_by' in repo:
+                        rules_with_generated.add(repo['discovered_by'])
+                    if kind == 'gitlab':
+                        repo_origin = _origin_key(base)
+                        for rule in rules:
+                            if (
+                                rule['type'] == 'gitlab'
+                                and _origin_key(rule['base_url']) == repo_origin
+                                and rule['owner'].lower() == owner.lower()
+                            ):
+                                rules_with_generated.add(rule['url'])
+                item = {
+                    'url': source['url'],
+                    'destination_name': dest_name,
+                    '_identity': (base.lower(), owner.lower(), name.lower()),
+                }
+                if 'type' in source: item['source_type'] = source['type']
+                if 'id' in source: item['source_id'] = source['id']
+                if 'id' in mirror: item['destination_id'] = mirror['id']
+                if 'legacy' in mirror:
+                    legacy = mirror['legacy']
+                    if not isinstance(legacy, dict) or set(legacy) != {'url', 'name', 'signature'}:
+                        return False
+                    item.update(legacy_url=legacy['url'], legacy_destination_name=legacy['name'], signature=legacy['signature'])
+                converted_by_dest[dest_key_name].append(item)
+        seen_identities_by_dest = {}
+        for dest_key_name, items in converted_by_dest.items():
+            dest_seen = _valid_route_items(items, named=True)
+            if dest_seen is None:
                 return False
-            if any(type(item[k]) is not int or item[k] <= 0 for k in ('source_id', 'destination_id') if k in item):
-                return False
-            names = {name.lower()}
-        elif isinstance(item, dict) and set(item) == {'url', 'source_id', 'destination_id', 'destination_name',
-                                                     'legacy_url', 'legacy_destination_name', 'signature'}:
-            if not isinstance(item['signature'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['signature']):
-                return False
-            url, old = item['url'], item['legacy_url']
-            if (not isinstance(url, str) or not isinstance(old, str)
-                    or any(type(item[k]) is not int or item[k] <= 0 for k in ('source_id', 'destination_id'))):
-                return False
-            for key in ('destination_name', 'legacy_destination_name'):
-                value = item[key]
-                if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', value) or value in ('.', '..') or len(value) > 100:
-                    return False
-            if url.rsplit('/', 2)[0].lower() != old.rsplit('/', 2)[0].lower():
-                return False
-            names = {item['destination_name'].lower(), item['legacy_destination_name'].lower()}
-        else:
+            if dest_key_name == selected_profile:
+                seen_identities_by_dest = dest_seen
+    else:
+        if not isinstance(sources, list) or not sources:
             return False
-        source_type = item.get('source_type') if isinstance(item, dict) else None
-        if not valid_source(url, source_type) or not valid_source(old, source_type):
+        seen_identities_by_dest = _valid_route_items(sources, named=False)
+        if seen_identities_by_dest is None:
             return False
-        source_names = {url.lower(), old.lower()}
-        if source_names & identities or names & destinations:
-            return False
-        identities.update(source_names)
-        destinations.update(names)
-        if item_identity is not None:
-            for dest_key in names:
-                seen_identities_by_dest[dest_key] = item_identity
     for rule in rules:
         if rule.get('has_explicit_prefix') and rule['url'] in rules_with_generated:
             return False
@@ -486,6 +528,53 @@ def valid_manifest(sources):
                 return False
             seen_identities_by_dest[dest_key] = ov_identity
     return True
+
+
+def _valid_route_items(items, *, named):
+    identities, destinations = set(), set()
+    seen_identities_by_dest = {}
+    for item in items:
+        item_identity = item.pop('_identity', None) if isinstance(item, dict) else None
+        if isinstance(item, str):
+            url, old = item, item
+            names = {url.rsplit('/', 1)[-1].lower()}
+        elif named and isinstance(item, dict) and set(item) <= {'url', 'destination_name', 'source_id', 'destination_id', 'source_type'} and {'url', 'destination_name'} <= set(item):
+            url = old = item['url']
+            name = item['destination_name']
+            if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or name in ('.', '..') or len(name) > 100:
+                return None
+            if any(type(item[k]) is not int or item[k] <= 0 for k in ('source_id', 'destination_id') if k in item):
+                return None
+            names = {name.lower()}
+        elif isinstance(item, dict) and set(item) == {'url', 'source_id', 'destination_id', 'destination_name',
+                                                     'legacy_url', 'legacy_destination_name', 'signature'}:
+            if not isinstance(item['signature'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['signature']):
+                return None
+            url, old = item['url'], item['legacy_url']
+            if (not isinstance(url, str) or not isinstance(old, str)
+                    or any(type(item[k]) is not int or item[k] <= 0 for k in ('source_id', 'destination_id'))):
+                return None
+            for key in ('destination_name', 'legacy_destination_name'):
+                value = item[key]
+                if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', value) or value in ('.', '..') or len(value) > 100:
+                    return None
+            if url.rsplit('/', 2)[0].lower() != old.rsplit('/', 2)[0].lower():
+                return None
+            names = {item['destination_name'].lower(), item['legacy_destination_name'].lower()}
+        else:
+            return None
+        source_type = item.get('source_type') if isinstance(item, dict) else None
+        if not valid_source(url, source_type) or not valid_source(old, source_type):
+            return None
+        source_names = {url.lower(), old.lower()}
+        if source_names & identities or names & destinations:
+            return None
+        identities.update(source_names)
+        destinations.update(names)
+        if item_identity is not None:
+            for dest_key in names:
+                seen_identities_by_dest[dest_key] = item_identity
+    return seen_identities_by_dest
 
 
 def local_json(path, credential):
@@ -656,7 +745,7 @@ def main(argv=None):
                   '--port', '--jobs', '--repository-timeout', '--lock', '--helper',
                   '--helper-python', '--sync-python', '--installation', '--app-id',
                   '--private-key-file', '--config-repo', '--config-account-type', '--asset-max-bytes', '--gitlab-token-file',
-                  '--forgejo-config-repo', '--forgejo-config-id'}
+                  '--forgejo-config-repo', '--forgejo-config-id', '--destination'}
         seen = {}
         i = 0
         while i < len(extra):
@@ -810,12 +899,38 @@ def main(argv=None):
                 if isinstance(sources, dict) and ({'sources', 'destination_account_type'} & sources.keys()):
                     print('legacy configuration format is no longer supported', file=sys.stderr)
                     return 2
-                if not valid_manifest(sources):
+                manual_destination = None
+                raw_dispatch = scheduler_env.get('FORGEJO_MANUAL_INPUTS')
+                if raw_dispatch is not None:
+                    inputs = json.loads(raw_dispatch, object_pairs_hook=unique_pairs)
+                    if not isinstance(inputs, dict):
+                        raise ValueError('invalid manual dispatch')
+                    raw_manual_dest = inputs.get('destination')
+                    if raw_manual_dest is not None:
+                        if not isinstance(raw_manual_dest, str):
+                            raise ValueError('invalid manual dispatch')
+                        manual_destination = raw_manual_dest or None
+                selected_destination = resolve_selected_destination(
+                    seen.get('--destination'),
+                    scheduler_env.get('MIRROR_DESTINATION'),
+                    manual_destination,
+                )
+                if not valid_manifest(sources, selected_destination=selected_destination):
                     raise ValueError('invalid manifest')
                 if isinstance(sources, dict):
-                    settings = next(iter(sources['destinations'].values()))
-                    if 'type' in settings and (settings['url'] != f"http://127.0.0.1:{seen.get('--port', '3000')}" or settings['owner'].lower() != seen.get('--owner', '').lower() or settings['auth'] != 'forgejo-home' or '--organization' in seen):
-                        raise ValueError('destination profile runtime mismatch')
+                    dest_name = selected_destination or sources.get('default_destination') or next(iter(sources['destinations']))
+                    settings = sources['destinations'][dest_name]
+                    if 'type' in settings:
+                        auths = sources.get('authentications')
+                        if (
+                            not isinstance(auths, dict)
+                            or settings['auth'] not in auths
+                            or auths[settings['auth']].get('type') != 'forgejo-token'
+                            or settings['url'] != f"http://127.0.0.1:{seen.get('--port', '3000')}"
+                            or settings['owner'].lower() != seen.get('--owner', '').lower()
+                            or '--organization' in seen
+                        ):
+                            raise ValueError('destination profile runtime mismatch')
                 if not (snapshot / 'repo_mirror' / 'forgejo_schedule.py').is_file():
                     raise ValueError('scheduler missing')
                 if 'FORGEJO_MANUAL_INPUTS' in scheduler_env and not (snapshot / 'repo_mirror' / 'forgejo_dispatch_runtime.py').is_file():

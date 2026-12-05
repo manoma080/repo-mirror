@@ -11,11 +11,13 @@ from repo_mirror.migration_attestation import forgejo_claim, sign, verify
 from repo_mirror.sources import verified_source_identity
 
 
-def prepare_source_transition(config, index, metadata, port, owner, secret):
+def prepare_source_transition(config, index, metadata, port, owner, secret, *, selected_destination=None):
     """Return a validated candidate preserving the original recovery binding."""
     if not isinstance(config, dict) or type(index) is not int or index < 0:
         raise ValueError('named manifest and repository index required')
-    entries = parse_manifest(config)
+    from repo_mirror.authentications import select_destination
+    entries = parse_manifest(config, selected_destination=selected_destination)
+    profile = select_destination(config, selected_destination)
     if index >= len(entries):
         raise ValueError('repository index out of range')
     entry = entries[index]
@@ -33,8 +35,9 @@ def prepare_source_transition(config, index, metadata, port, owner, secret):
     if new_url == old_url:
         return deepcopy(config)
     candidate = deepcopy(config)
-    repository = candidate['repositories'][index]
-    profile = next(iter(candidate['destinations']))
+    raw_indexes = [i for i, repo in enumerate(candidate['repositories']) if profile in repo.get('mirrors', {})]
+    raw_index = raw_indexes[index]
+    repository = candidate['repositories'][raw_index]
     mirror = repository['mirrors'][profile]
     original_url = entry.get('legacy_url', old_url)
     original_name = entry.get('legacy_destination_name', entry['destination_name'])
@@ -60,7 +63,7 @@ def prepare_source_transition(config, index, metadata, port, owner, secret):
     elif configured is None or configured.lower() == old_name.lower():
         mirror['name'] = new_name
     mirror['legacy'] = {'url': original_url, 'name': original_name, 'signature': '0' * 64}
-    candidate_entry = parse_manifest(candidate)[index]
+    candidate_entry = parse_manifest(candidate, selected_destination=profile)[index]
     mirror['legacy']['signature'] = sign(forgejo_claim(candidate_entry, port, owner), secret)
-    parse_manifest(candidate)
+    parse_manifest(candidate, selected_destination=profile)
     return candidate

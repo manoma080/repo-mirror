@@ -336,7 +336,7 @@ def _parse_existing_entries(repositories, *, rewrite_rule_url=None, rewrite_owne
 
 
 def _configured_child_dest_name(rule, child, profile, *, allow_forgejo_port=False):
-    mirror = child['mirrors'][profile]
+    mirror = child['mirrors'].get(profile, {})
     if 'name' in mirror:
         return mirror['name']
     _, _, _, child_name = parse_repo_url(
@@ -424,8 +424,8 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
         if 'destination_name_prefix' not in raw_rule:
             needs_preserve = False
             for child in rule_children:
-                mirror = child['mirrors'][profile]
-                if 'name' not in mirror:
+                mirror = child['mirrors'].get(profile)
+                if mirror is None or 'name' not in mirror:
                     continue
                 _, _, _, child_name = parse_repo_url(
                     child['source']['url'],
@@ -492,20 +492,25 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
                 raise ValueError('existing source mapping conflicts')
             if 'discovered_by' in matched.entry and matched.entry['discovered_by'] != old_rule_url:
                 raise ValueError('existing source mapping conflicts')
-            if from_groups or 'discovered_by' in matched.entry:
-                mirror = matched.entry['mirrors'][profile]
-                if type(mirror.get('id')) is not int or mirror['id'] <= 0:
-                    raise ValueError('existing source mapping conflicts')
-            if from_groups:
-                mirror = matched.entry['mirrors'][profile]
-                active_bindings.append((matched.entry['source']['url'], source_id, mirror.get('name', '')))
-            tracked_count += 1
-            continue
+            if profile in matched.entry['mirrors']:
+                if from_groups or 'discovered_by' in matched.entry:
+                    mirror = matched.entry['mirrors'][profile]
+                    if type(mirror.get('id')) is not int or mirror['id'] <= 0:
+                        raise ValueError('existing source mapping conflicts')
+                if from_groups:
+                    mirror = matched.entry['mirrors'][profile]
+                    active_bindings.append((matched.entry['source']['url'], source_id, mirror.get('name', '')))
+                tracked_count += 1
+                continue
 
-        url_matches = [
-            rec for rec in parsed_existing
-            if (group_origin_key(rec.base), rec.owner.lower(), rec.name.lower()) == url_identity
-        ]
+        url_matches = (
+            [
+                rec for rec in parsed_existing
+                if (group_origin_key(rec.base), rec.owner.lower(), rec.name.lower()) == url_identity
+            ]
+            if not id_matches
+            else []
+        )
         if url_matches:
             if len(url_matches) > 1:
                 raise ValueError('existing source mapping conflicts')
@@ -556,9 +561,8 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
 
             derived_name = f"{effective_rule['destination_name_prefix']}-{name}"
             ov = next((v for k, v in effective_rule['overrides'].items() if k.lower() == name.lower()), None)
-            mirror = matched.entry['mirrors'][profile]
-            configured_name = mirror.get('name')
-            if (ov is not None and 'name' in ov) or (configured_name is not None and configured_name != derived_name):
+            mirror = matched.entry['mirrors'].get(profile)
+            if mirror is None:
                 conflicts.append(
                     IdentityConflict(
                         source_type=effective_rule['type'],
@@ -567,11 +571,27 @@ def _plan_rule(rule_index, total_rules, rule, raw_rule, profile, repositories, a
                         name=name,
                         pinned_id=pinned_id,
                         discovered_id=source_id,
-                        reason='cannot adopt a repository with a configured destination name',
+                        reason='cannot adopt a repository without a pinned destination id',
                     )
                 )
                 handled_entry_ids.add(id(matched.entry))
                 continue
+            else:
+                configured_name = mirror.get('name')
+                if (ov is not None and 'name' in ov) or (configured_name is not None and configured_name != derived_name):
+                    conflicts.append(
+                        IdentityConflict(
+                            source_type=effective_rule['type'],
+                            base_url=effective_rule['base_url'],
+                            owner=effective_rule['owner'],
+                            name=name,
+                            pinned_id=pinned_id,
+                            discovered_id=source_id,
+                            reason='cannot adopt a repository with a configured destination name',
+                        )
+                    )
+                    handled_entry_ids.add(id(matched.entry))
+                    continue
 
             old_dest_id = mirror.get('id')
             if type(old_dest_id) is not int or old_dest_id <= 0:
@@ -974,17 +994,17 @@ class ForgejoDestinationOnboardingAdapter:
         return readback
 
 
-def _validate_document(doc, runner):
+def _validate_document(doc, runner, *, selected_destination=None):
     if runner == 'github':
-        return normalize_config(doc)
+        return normalize_config(doc, selected_destination=selected_destination)
     if runner != 'forgejo':
         raise ValueError('invalid onboarding runner')
     if not isinstance(doc, dict):
         raise ValueError('invalid named manifest')
     if 'groups' in doc and set(doc) - {CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
-                                       WIPE_DETECTION_KEY} != {'destinations', 'repositories', 'groups'}:
+                                       WIPE_DETECTION_KEY, 'authentications', 'default_destination'} != {'destinations', 'repositories', 'groups'}:
         raise ValueError('invalid group manifest')
-    parse_manifest(doc)
+    parse_manifest(doc, selected_destination=selected_destination)
     return {k: v for k, v in doc.items() if k != 'groups'} if 'groups' in doc else doc
 
 
@@ -1029,7 +1049,9 @@ def _build_repository_entry(item, profile, dest_id, *, from_groups=False):
 def _collect_existing_destination_names(raw_config, profile, rules_by_url, *, forgejo=False):
     names = set()
     for entry in raw_config['repositories']:
-        mirror = entry['mirrors'][profile]
+        mirror = entry['mirrors'].get(profile)
+        if mirror is None:
+            continue
         if 'name' in mirror:
             names.add(mirror['name'].lower())
         elif 'discovered_by' in entry:
@@ -1076,6 +1098,34 @@ def _remove_adopted_entries(repositories, rule_plan, adoptions):
         del repositories[matches[0]]
 
 
+def _merge_created_entries(repositories, created_entries, profile, *, allow_forgejo_port=False):
+    by_identity = {}
+    for entry in repositories:
+        kind, base, owner, name = parse_repo_url(
+            entry['source']['url'],
+            source_type=entry['source'].get('type'),
+            allow_forgejo_port=allow_forgejo_port,
+        )
+        by_identity[(kind, group_origin_key(base), owner.lower(), name.lower())] = entry
+    for created in created_entries:
+        kind, base, owner, name = parse_repo_url(
+            created['source']['url'],
+            source_type=created['source'].get('type'),
+            allow_forgejo_port=allow_forgejo_port,
+        )
+        key = (kind, group_origin_key(base), owner.lower(), name.lower())
+        existing = by_identity.get(key)
+        if existing is not None and profile not in existing['mirrors']:
+            existing['mirrors'][profile] = created['mirrors'][profile]
+            if 'id' in created['source'] and 'id' not in existing['source']:
+                existing['source']['id'] = created['source']['id']
+            if 'discovered_by' in created and 'discovered_by' not in existing:
+                existing['discovered_by'] = created['discovered_by']
+        else:
+            repositories.append(created)
+            by_identity[key] = created
+
+
 def _prevalidate_plans(raw_config, profile, plans, destination_adapter, stream, *, runner='github'):
     allow_forgejo_port = runner == 'forgejo'
     rules_by_url = {plan.rule['url']: plan.rule for plan in plans}
@@ -1116,9 +1166,14 @@ def _prevalidate_plans(raw_config, profile, plans, destination_adapter, stream, 
                 _log_rule_failure(rule_plan, exc, stream)
                 raise exc
             planned_dests.add(key)
-            projected['repositories'].append(_build_repository_entry(item, profile, 1, from_groups=rule_plan.from_groups))
+            _merge_created_entries(
+                projected['repositories'],
+                [_build_repository_entry(item, profile, 1, from_groups=rule_plan.from_groups)],
+                profile,
+                allow_forgejo_port=allow_forgejo_port,
+            )
     try:
-        _validate_document(projected, runner)
+        _validate_document(projected, runner, selected_destination=profile)
     except Exception as exc:
         if plans:
             target_plan = next((p for p in plans if p.relocated_to is not None), plans[0])
@@ -1217,8 +1272,13 @@ def _publish_rule(
                     )
                     entry['source']['url'] = f"{rule_plan.rule['base_url']}/{rule_plan.relocated_to}/{child_name}"
                     entry['discovered_by'] = rule_plan.rule['url']
-    doc['repositories'].extend(created_entries)
-    _validate_document(doc, runner)
+    _merge_created_entries(
+        doc['repositories'],
+        created_entries,
+        profile,
+        allow_forgejo_port=allow_forgejo_port,
+    )
+    _validate_document(doc, runner, selected_destination=profile)
     after = (json.dumps(doc, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
     store.publish(sha, after)
     observed, _ = store.read()
@@ -1237,7 +1297,7 @@ def _find_orphaned_legacy(
 ):
     orphans = []
     for entry in raw_config['repositories']:
-        if 'discovered_by' in entry:
+        if 'discovered_by' in entry or profile not in entry['mirrors']:
             continue
         mirror_name = entry['mirrors'][profile].get('name', '')
         if not isinstance(mirror_name, str) or not _GENERATED.fullmatch(mirror_name):
@@ -1269,8 +1329,11 @@ def onboard_auto_discoveries(
     runner='github',
     emit_group_warnings=True,
     archive_timestamp=None,
+    selected_destination=None,
 ):
     """Run fail-closed discovery, destination creation, and per-rule CAS publication."""
+    from repo_mirror.authentications import select_destination
+
     stream = sys.stderr if stream is None else stream
     if destination_adapter is None:
         destination_adapter = GitHubDestinationOnboardingAdapter(dst, owner, account_type)
@@ -1278,9 +1341,9 @@ def onboard_auto_discoveries(
     if current != config_bytes:
         raise ValueError('authoritative configuration differs from checkout')
     raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
-    validated = _validate_document(raw_config, runner)
+    validated = _validate_document(raw_config, runner, selected_destination=selected_destination)
     rule_items = _extract_rules(raw_config, validated, runner, stream=stream, emit_group_warnings=emit_group_warnings)
-    profile = next(iter(raw_config['destinations']))
+    profile = select_destination(raw_config, selected_destination)
 
     can_rename = callable(getattr(destination_adapter, 'rename_repository', None))
     plans = []
@@ -1493,6 +1556,7 @@ def onboard_auto_discoveries_forgejo(
     stream=None,
     emit_group_warnings=True,
     archive_timestamp=None,
+    selected_destination=None,
 ):
     """Run fail-closed ``auto_discoveries`` onboarding for the Forgejo runner."""
     store = CASConfigStore(cas)
@@ -1506,6 +1570,7 @@ def onboard_auto_discoveries_forgejo(
         stream=stream,
         emit_group_warnings=emit_group_warnings,
         archive_timestamp=archive_timestamp,
+        selected_destination=selected_destination,
     )
 
 

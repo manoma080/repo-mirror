@@ -67,39 +67,54 @@ def main(argv=None):
         help="warn about repositories with no commit or release activity for this many days; 0 disables",
     )
     args = parser.parse_args(argv)
-    inactive_days = parse_inactive_days(args.inactive_after_days)
-    max_workers = 16
-    if not os.environ.get("MIRROR_TIMESTAMP_SECRET"):
-        raise ReleaseRecoveryError("secret")
-    journal = FailureJournal(args.failures) if args.failures else None
-    token, owner = os.environ.get("GH_TOKEN"), os.environ.get("DESTINATION_OWNER")
-    app_id = os.environ.get("MIRROR_APP_ID")
-    private_key = os.environ.pop("MIRROR_APP_PRIVATE_KEY", None)
-    if (
-        (not token and not (app_id and private_key))
-        or not owner
-        or not NAME.fullmatch(owner)
-        or owner in (".", "..")
-    ):
-        raise ValueError("GH_TOKEN and valid DESTINATION_OWNER are required")
-    with open(args.config, 'rb') as f:
-        from repo_mirror.config_json import unique_pairs
-        config_bytes = f.read()
-        config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
-    config = normalize_config(config)
-    if 'destination_profile' in config:
-        from repo_mirror.destination_profile import validate_runtime
-        validate_runtime(config['destination_profile'], 'github', 'https://github.com', owner, 'mirrorbot')
-        if not app_id or not private_key:
-            raise ValueError('mirrorbot app credentials required')
-    environment_type = os.environ.get("DESTINATION_ACCOUNT_TYPE") or None
-    if environment_type is not None and environment_type != config['account_type']:
-        raise ValueError("destination account type mismatch")
-    account_type = environment_type or config['account_type']
-    if account_type not in ("personal", "organization"):
-        raise ValueError("account_type must be personal or organization")
-    if app_id or private_key:
-        token = AppTokenProvider(app_id or "", private_key, owner, account_type)
+    try:
+        inactive_days = parse_inactive_days(args.inactive_after_days)
+        max_workers = 16
+        if not os.environ.get("MIRROR_TIMESTAMP_SECRET"):
+            raise ReleaseRecoveryError("secret")
+        journal = FailureJournal(args.failures) if args.failures else None
+        token, owner = os.environ.get("GH_TOKEN"), os.environ.get("DESTINATION_OWNER")
+        app_id = os.environ.get("MIRROR_APP_ID")
+        private_key = os.environ.get("MIRROR_APP_PRIVATE_KEY")
+        if (
+            (not token and not (app_id and private_key))
+            or not owner
+            or not NAME.fullmatch(owner)
+            or owner in (".", "..")
+        ):
+            raise ValueError("GH_TOKEN and valid DESTINATION_OWNER are required")
+        selected_destination = os.environ.get("MIRROR_DESTINATION") or None
+        with open(args.config, 'rb') as f:
+            from repo_mirror.config_json import unique_pairs
+            config_bytes = f.read()
+            raw_config = json.loads(config_bytes, object_pairs_hook=unique_pairs)
+        config = normalize_config(raw_config, selected_destination=selected_destination)
+        selected_dest_name = config['selected_destination']
+        if 'destination_profile' in config:
+            from repo_mirror.destination_profile import validate_runtime
+            validate_runtime(
+                config['destination_profile'],
+                'github',
+                'https://github.com',
+                owner,
+                authentications=raw_config.get('authentications'),
+                has_authentications=('authentications' in raw_config),
+            )
+        environment_type = os.environ.get("DESTINATION_ACCOUNT_TYPE") or None
+        if environment_type is not None and environment_type != config['account_type']:
+            raise ValueError("destination account type mismatch")
+        account_type = environment_type or config['account_type']
+        if account_type not in ("personal", "organization"):
+            raise ValueError("account_type must be personal or organization")
+        src_token = AppTokenProvider(app_id or "", private_key, owner, account_type) if (app_id or private_key) else token
+        from repo_mirror.authentications import resolve_destination_credentials
+        dest_creds = resolve_destination_credentials(raw_config, selected_dest_name)
+    finally:
+        os.environ.pop("MIRROR_APP_PRIVATE_KEY", None)
+    if dest_creds is not None:
+        dest_token = AppTokenProvider(dest_creds['app_id'], dest_creds['private_key'], owner, account_type)
+    else:
+        dest_token = src_token
     entries = config["repositories"]
     host_limits = HostLimits.from_config(config.get(CONFIG_KEY), default=max_workers)
     wipe_config = config.get(WIPE_DETECTION_KEY)
@@ -114,7 +129,7 @@ def main(argv=None):
         raise ValueError("ignore-releases override requires source URLs")
     if not (selected_urls and selected_urls.strip()) and (custom or visibility not in ("private", "unchanged")):
         raise ValueError("destination settings require source URLs")
-    github_src, other_src, dst = SourceAPI(token), API(), API(token)
+    github_src, other_src, dst = SourceAPI(src_token), API(), API(dest_token)
     if callable(getattr(github_src, 'restrict_origin', None)):
         github_src.restrict_origin('https://api.github.com')
     # Public GitLab and Forgejo sources must never inherit destination
@@ -200,14 +215,18 @@ def main(argv=None):
                 recovery_store,
                 source_client,
                 GitHubDestinationOnboardingAdapter(dst, owner, account_type),
-                {"https://github.com": ("x-access-token", token)},
-                github_metadata_token=token,
+                {"https://github.com": ("x-access-token", src_token)},
+                github_metadata_token=src_token,
+                profile=selected_dest_name,
                 use_graphql=config.get(GRAPHQL_CONFIG_KEY, True),
                 selected_urls=selected_urls,
             )
             if recreate_result.config_bytes != config_bytes:
                 config_bytes = recreate_result.config_bytes
-                config = normalize_config(json.loads(config_bytes, object_pairs_hook=unique_pairs))
+                config = normalize_config(
+                    json.loads(config_bytes, object_pairs_hook=unique_pairs),
+                    selected_destination=selected_destination,
+                )
                 entries = config["repositories"]
         except Exception as exc:
             recreate_result = None
@@ -226,9 +245,13 @@ def main(argv=None):
             dst,
             owner=owner,
             account_type=account_type,
+            selected_destination=selected_destination,
         )
         config_bytes = onboarding_result.config_bytes
-        config = normalize_config(json.loads(config_bytes, object_pairs_hook=unique_pairs))
+        config = normalize_config(
+            json.loads(config_bytes, object_pairs_hook=unique_pairs),
+            selected_destination=selected_destination,
+        )
         entries = config["repositories"]
         if selected_urls and selected_urls.strip() and onboarding_result.relocated_rules:
             relocated_map = {old.lower(): new for old, new in onboarding_result.relocated_rules}
@@ -472,7 +495,7 @@ def main(argv=None):
                         kwargs["journal"] = journal
                     if wipe_thresholds is not None:
                         kwargs["wipe_thresholds"] = wipe_thresholds
-                    relocation = mirror_repository(source, name, owner, src, dst, token, account_type, **kwargs)
+                    relocation = mirror_repository(source, name, owner, src, dst, dest_token, account_type, **kwargs)
                 if isinstance(relocation, dict):
                     print(f"repository {repo_index} source relocation detected; migration deferred", file=sys.stderr, flush=True)
                 detail = None
@@ -603,8 +626,10 @@ def main(argv=None):
     print("\n===== Summary =====", file=sys.stderr, flush=True)
     recovered_count = len(recreate_result.recovered) if recreate_result is not None else 0
     recovered_suffix = f" recovered={recovered_count}" if recovered_count > 0 else ""
+    skipped_count = config.get("skipped_repositories", 0)
+    skipped_suffix = f" skipped={skipped_count}" if skipped_count > 0 else ""
     print(
-        f"summary sources={len(entries)} discovery_failed=0 repositories={len(plan)} succeeded={succeeded} failed={len(failures)}{recovered_suffix}",
+        f"summary sources={len(entries)} discovery_failed=0 repositories={len(plan)} succeeded={succeeded} failed={len(failures)}{recovered_suffix}{skipped_suffix}",
         file=sys.stderr,
         flush=True,
     )

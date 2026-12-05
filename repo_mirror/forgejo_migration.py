@@ -105,9 +105,9 @@ def _url(part):
     return f"{part['origin']}/{part['owner']}/{part['name']}"
 
 
-def _entries(data):
+def _entries(data, selected_destination=None):
     try:
-        return parse_manifest(json.loads(data, object_pairs_hook=unique_pairs))
+        return parse_manifest(json.loads(data, object_pairs_hook=unique_pairs), selected_destination=selected_destination)
     except (UnicodeDecodeError, ValueError):
         raise MigrationRefused('migration state inconsistent') from None
 
@@ -144,8 +144,9 @@ class _ManifestConfiguration:
 class _ForgejoPolicy:
     """Provider adapter binding the shared transaction to the Forgejo manifest."""
 
-    def __init__(self, source, port, owner, secret):
+    def __init__(self, source, port, owner, secret, *, selected_destination=None):
         self.source, self.port, self.owner, self.secret = source, port, owner, secret
+        self.selected_destination = selected_destination
 
     def error(self, message):
         return MigrationRefused(message)
@@ -182,7 +183,7 @@ class _ForgejoPolicy:
 
     def _document(self, configuration, entry):
         data = configuration.read()[0]
-        entries = _entries(data)
+        entries = _entries(data, selected_destination=self.selected_destination)
         return data, entries[self._locate(entries, entry)]
 
     def verify_config(self, configuration, entry):
@@ -271,7 +272,7 @@ class _ForgejoPolicy:
 
     def publish(self, configuration, entry):
         data = configuration.read()[0]
-        entries = _entries(data)
+        entries = _entries(data, selected_destination=self.selected_destination)
         try:
             document = json.loads(data, object_pairs_hook=unique_pairs)
         except (UnicodeDecodeError, ValueError):
@@ -293,8 +294,10 @@ class _ForgejoPolicy:
         origin, owner, name = item['url'].rsplit('/', 2)
         metadata = self.metadata(origin, owner, name)
         try:
-            candidate = prepare_source_transition(document, index, metadata, self.port, self.owner, self.secret)
-            moved = parse_manifest(candidate)[index]
+            candidate = prepare_source_transition(
+                document, index, metadata, self.port, self.owner, self.secret,
+                selected_destination=self.selected_destination)
+            moved = parse_manifest(candidate, selected_destination=self.selected_destination)[index]
         except ValueError:
             raise MigrationRefused('source pin mismatch') from None
         if (moved['url'].lower() != _url(entry['source']).lower()
@@ -308,7 +311,8 @@ class _ForgejoPolicy:
 class ForgejoMigration:
     """Resumable rename and configuration publication for one relocation."""
 
-    def __init__(self, store, cas, destination, source, secret, port, owner, config_path=CONFIG_PATH):
+    def __init__(self, store, cas, destination, source, secret, port, owner, config_path=CONFIG_PATH,
+                 *, selected_destination=None):
         if not isinstance(secret, str) or len(secret.encode()) < 32:
             raise ValueError('invalid migration secret')
         if type(port) is not int or not 0 < port < 65536:
@@ -319,7 +323,8 @@ class ForgejoMigration:
             raise ValueError('invalid configuration path')
         self.store, self.cas, self.destination, self.source = store, cas, destination, source
         self.secret, self.port, self.owner, self.config_path = secret, port, owner, config_path
-        self.policy = _ForgejoPolicy(source, port, owner, secret)
+        self.selected_destination = selected_destination
+        self.policy = _ForgejoPolicy(source, port, owner, secret, selected_destination=selected_destination)
         self.transaction = MigrationTransaction(
             store, destination, _ManifestConfiguration(cas), secret=secret,
             config_path=config_path, policy=self.policy)
@@ -347,7 +352,7 @@ class ForgejoMigration:
         publication target must still contain exactly those bytes. Returns the
         authoritative bytes afterwards so a later relocation can be applied.
         """
-        entries = _entries(document)
+        entries = _entries(document, selected_destination=self.selected_destination)
         if self._config() != document:
             raise MigrationRefused('configuration changed by another writer')
         entry = self._plan(document, self._locate_relocation(entries, relocation))
@@ -373,23 +378,26 @@ class ForgejoMigration:
     def _plan(self, document_bytes, index):
         try:
             document = json.loads(document_bytes, object_pairs_hook=unique_pairs)
-            current = parse_manifest(document)[index]
+            current = parse_manifest(document, selected_destination=self.selected_destination)[index]
         except (UnicodeDecodeError, ValueError):
             raise MigrationRefused('migration state inconsistent') from None
         try:
             metadata = self.policy.metadata(*current['url'].rsplit('/', 2))
-            candidate = prepare_source_transition(document, index, metadata, self.port, self.owner, self.secret)
-            moved = parse_manifest(candidate)[index]
+            candidate = prepare_source_transition(
+                document, index, metadata, self.port, self.owner, self.secret,
+                selected_destination=self.selected_destination)
+            moved = parse_manifest(candidate, selected_destination=self.selected_destination)[index]
         except ValueError:
             raise MigrationRefused('source relocation is not verified') from None
         if moved['url'] == current['url'] or 'legacy_identity' not in moved:
             raise MigrationRefused('source relocation is not verified')
+        from repo_mirror.authentications import select_destination
         # The recovery binding and both IDs survive every later move; the
         # journal key is derived from the source origin and ID, not its name.
         record = {
             'source': {'origin': moved['url'].rsplit('/', 2)[0], 'id': moved['source_id'],
                        'owner': moved['url'].rsplit('/', 2)[1], 'name': moved['url'].rsplit('/', 2)[2]},
-            'destination': {'profile': next(iter(document['destinations'])), 'owner': self.owner,
+            'destination': {'profile': select_destination(document, self.selected_destination), 'owner': self.owner,
                             'name': moved['destination_name'], 'id': moved['destination_id']},
             'recovery': {'source_origin': moved['legacy_url'].rsplit('/', 2)[0],
                          'source_owner': moved['legacy_url'].rsplit('/', 2)[1],
@@ -439,7 +447,7 @@ class DeferredMigration:
         return self._load().apply(document, relocation)
 
 
-def build_migration(args, secret):
+def build_migration(args, secret, *, selected_destination=None):
     """Construct the transaction from scheduler arguments; None when unconfigured."""
     forgejo_repo = getattr(args, 'forgejo_config_repo', None)
     slug = forgejo_repo or getattr(args, 'config_repo', None)
@@ -485,6 +493,8 @@ def build_migration(args, secret):
     api = api_class(f'http://127.0.0.1:{args.port}', args.token_file)
     # Pin the checked credential; re-opening its path could race with replacement.
     api.token = lambda: forgejo_token
+    dest_api = api_class(f'http://127.0.0.1:{args.port}', args.token_file)
+    dest_api.token = lambda: forgejo_token
 
     def probe(origin, owner, name):
         identity = f'{origin}/{owner}/{name}'
@@ -511,5 +521,6 @@ def build_migration(args, secret):
         cas = GitHubConfigCAS(github, owner, repo, 'main', config_path)
         backend = FileMigrations(os.path.join(args.journal_dir, 'migrations.json'))
     store = MigrationsStore(backend, secret)
-    return ForgejoMigration(store, cas, ForgejoRenameAPI(api, args.owner), probe,
-                            secret, args.port, args.owner, config_path=config_path)
+    return ForgejoMigration(store, cas, ForgejoRenameAPI(dest_api, args.owner), probe,
+                            secret, args.port, args.owner, config_path=config_path,
+                            selected_destination=selected_destination)

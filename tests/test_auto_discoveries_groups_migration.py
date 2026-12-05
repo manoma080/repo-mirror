@@ -42,7 +42,7 @@ def _group(owner='team/sub', group_id=7, base_url='https://gitlab.com'):
 class GroupTranslationAndWarningsTests(unittest.TestCase):
     def test_translate_groups_is_in_memory_only_and_emits_one_warning_per_group(self):
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'repositories': [],
             'groups': [_group('team/sub', 7), _group('other/org', 8)],
         }
@@ -63,17 +63,17 @@ class GroupTranslationAndWarningsTests(unittest.TestCase):
         self.assertNotIn('https://', stream.getvalue())
 
         empty_stream = io.StringIO()
-        self.assertEqual(translate_groups({'destinations': {'forgejo-home': {}}, 'repositories': []}, stream=empty_stream), [])
+        self.assertEqual(translate_groups({'destinations': {'forgejo-local': {}}, 'repositories': []}, stream=empty_stream), [])
         self.assertEqual(empty_stream.getvalue(), '')
 
     def test_steady_state_config_bytes_unchanged_and_warnings_accurate(self):
         gen_name = gitlab_generated_name('https://gitlab.com', 7, 42)
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'repositories': [
                 {
                     'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                    'mirrors': {'forgejo-home': {'name': gen_name, 'id': 7001}},
+                    'mirrors': {'forgejo-local': {'name': gen_name, 'id': 7001}},
                 }
             ],
             'groups': [_group('team/sub', 7)],
@@ -154,12 +154,12 @@ class GroupTranslationAndWarningsTests(unittest.TestCase):
 
     def test_no_deprecation_warning_when_groups_is_absent(self):
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'auto_discoveries': [{'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7}],
             'repositories': [
                 {
                     'source': {'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                    'mirrors': {'forgejo-home': {'name': 'mirror-team-sub-proj', 'id': 7001}},
+                    'mirrors': {'forgejo-local': {'name': 'mirror-team-sub-proj', 'id': 7001}},
                     'discovered_by': 'https://gitlab.com/team/sub',
                 }
             ],
@@ -199,14 +199,14 @@ class DuplicateGroupDeclarationTests(unittest.TestCase):
         cases = [
             # Same origin + id (with case/port difference)
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'repositories': [],
                 'groups': [_group('team/sub', 7, 'https://gitlab.com:443')],
                 'auto_discoveries': [{'url': 'https://GitLab.com/other/group', 'type': 'gitlab', 'id': 7}],
             },
             # Same origin + owner (case-insensitive)
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'repositories': [],
                 'groups': [_group('team/sub', 7)],
                 'auto_discoveries': [{'url': 'https://gitlab.com/Team/Sub', 'type': 'gitlab', 'id': 99}],
@@ -258,13 +258,13 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
         existing_name = gitlab_generated_name('https://gitlab.com', 7, 42)
         new_name = gitlab_generated_name('https://gitlab.com', 7, 43)
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'groups': [_group('team/sub', 7)],
             'auto_discoveries': [{'url': 'https://github.com/Alice', 'id': 100, 'destination_name_prefix': 'gh'}],
             'repositories': [
                 {
                     'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/existing', 'id': 42},
-                    'mirrors': {'forgejo-home': {'name': existing_name, 'id': 7001}},
+                    'mirrors': {'forgejo-local': {'name': existing_name, 'id': 7001}},
                 }
             ],
         }
@@ -327,10 +327,10 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
         self.assertIn('groups', published)
         self.assertEqual(len(published['auto_discoveries']), 1)
         by_url = {r['source']['url']: r for r in published['repositories']}
-        self.assertEqual(by_url['https://gitlab.com/team/sub/existing']['mirrors']['forgejo-home']['name'], existing_name)
-        self.assertEqual(by_url['https://gitlab.com/team/sub/added']['mirrors']['forgejo-home']['name'], new_name)
+        self.assertEqual(by_url['https://gitlab.com/team/sub/existing']['mirrors']['forgejo-local']['name'], existing_name)
+        self.assertEqual(by_url['https://gitlab.com/team/sub/added']['mirrors']['forgejo-local']['name'], new_name)
         self.assertNotIn('discovered_by', by_url['https://gitlab.com/team/sub/added'])
-        self.assertEqual(by_url['https://github.com/Alice/one']['mirrors']['forgejo-home']['name'], 'gh-one')
+        self.assertEqual(by_url['https://github.com/Alice/one']['mirrors']['forgejo-local']['name'], 'gh-one')
         self.assertEqual(by_url['https://github.com/Alice/one']['discovered_by'], 'https://github.com/Alice')
 
     def test_prefix_rejected_on_rule_with_existing_gitlab_24hex_child(self):
@@ -338,28 +338,28 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
         docs = [
             # Migrated child with discovered_by
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'auto_discoveries': [
                     {'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7, 'destination_name_prefix': 'custom'}
                 ],
                 'repositories': [
                     {
                         'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                        'mirrors': {'forgejo-home': {'name': gen_name, 'id': 7001}},
+                        'mirrors': {'forgejo-local': {'name': gen_name, 'id': 7001}},
                         'discovered_by': 'https://gitlab.com/team/sub',
                     }
                 ],
             },
             # Legacy child without discovered_by under the same group
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'auto_discoveries': [
                     {'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7, 'destination_name_prefix': 'custom'}
                 ],
                 'repositories': [
                     {
                         'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                        'mirrors': {'forgejo-home': {'name': gen_name, 'id': 7001}},
+                        'mirrors': {'forgejo-local': {'name': gen_name, 'id': 7001}},
                     }
                 ],
             },
@@ -385,12 +385,12 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
         gen_name = 'gitlab-' + ('ab' * 12)
         bad_docs = [
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'auto_discoveries': [{'url': 'https://github.com/Alice', 'destination_name_prefix': gen_name}],
                 'repositories': [],
             },
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'auto_discoveries': [
                     {
                         'url': 'https://github.com/Alice',
@@ -401,7 +401,7 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
                 'repositories': [],
             },
             {
-                'destinations': {'forgejo-home': {'account_type': 'personal'}},
+                'destinations': {'forgejo-local': {'account_type': 'personal'}},
                 'auto_discoveries': [
                     {
                         'url': 'https://github.com/Alice',
@@ -420,7 +420,7 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
 
         # Prefix 'gitlab' + discovered repo '<24hex>' producing 'gitlab-<24hex>' is also refused at onboarding.
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'auto_discoveries': [{'url': 'https://github.com/Alice', 'id': 100, 'destination_name_prefix': 'gitlab'}],
             'repositories': [],
         }
@@ -447,7 +447,7 @@ class GeneratedNameAndPrefixMigrationTests(unittest.TestCase):
 
     def test_translated_group_never_falls_back_to_user_namespace(self):
         doc = {
-            'destinations': {'forgejo-home': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'groups': [_group('alice', 7)],
             'repositories': [],
         }

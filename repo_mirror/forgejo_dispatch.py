@@ -14,7 +14,7 @@ from repo_mirror.gitlab_onboarding_forgejo import validate_groups
 from repo_mirror.host_limits import CONFIG_KEY, HostLimits
 
 _FIELDS = {'source_urls', 'add_to_config', 'destination_name', 'visibility',
-           'remove_from_config', 'ignore_releases'}
+           'remove_from_config', 'ignore_releases', 'destination'}
 _NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 _GENERATED = re.compile(r'gitlab-[0-9a-f]{24}', re.IGNORECASE)
 _GITHUB_ALIAS = re.compile(r'^https://(?:api\.)?github\.com/', re.IGNORECASE)
@@ -39,11 +39,12 @@ def _options(inputs):
         raise DispatchError('unknown dispatch input')
     urls = inputs.get('source_urls', '')
     destination = inputs.get('destination_name', '')
+    selected_destination = inputs.get('destination', '')
     add = _flag(inputs.get('add_to_config', False))
     remove = _flag(inputs.get('remove_from_config', False))
     visibility = inputs.get('visibility', 'unchanged')
     releases = inputs.get('ignore_releases', 'keep')
-    if not isinstance(urls, str) or not isinstance(destination, str):
+    if not isinstance(urls, str) or not isinstance(destination, str) or not isinstance(selected_destination, str):
         raise DispatchError('invalid dispatch input')
     if visibility not in ('', 'unchanged', 'private', 'public'):
         raise DispatchError('invalid visibility')
@@ -60,7 +61,7 @@ def _options(inputs):
         raise DispatchError('incompatible dispatch inputs')
     if destination and (len(parts) != 1 or not _NAME.fullmatch(destination)):
         raise DispatchError('custom destination requires one URL and a valid repository name')
-    return parts, add, remove, destination, visibility, releases
+    return parts, add, remove, destination, visibility, releases, selected_destination
 
 
 def _origin(base):
@@ -89,13 +90,14 @@ def _url_key(route):
 
 
 
-def _validated(document, owner, port):
+def _validated(document, owner, port, *, selected_destination=None):
+    from repo_mirror.authentications import select_destination, validate_destinations
     if is_legacy_config(document):
         raise DispatchError(LEGACY_CONFIG_ERROR)
     from repo_mirror.wipe_detection import CONFIG_KEY as WIPE_DETECTION_KEY, WipeThresholds
     WipeThresholds.from_config(document.get(WIPE_DETECTION_KEY))
     if set(document) - {'groups', CONFIG_KEY, 'auto_discoveries', GRAPHQL_CONFIG_KEY,
-                        WIPE_DETECTION_KEY} != {'destinations', 'repositories'}:
+                        WIPE_DETECTION_KEY, 'authentications', 'default_destination'} != {'destinations', 'repositories'}:
         raise DispatchError('invalid named manifest')
     if GRAPHQL_CONFIG_KEY in document and type(document[GRAPHQL_CONFIG_KEY]) is not bool:
         raise DispatchError('graphql must be a boolean')
@@ -104,17 +106,22 @@ def _validated(document, owner, port):
     if CONFIG_KEY in document:
         HostLimits.from_config(document[CONFIG_KEY], default=4)
     runtime = {key: value for key, value in document.items() if key != 'groups'}
-    profiles, repos = runtime['destinations'], runtime['repositories']
-    if not isinstance(profiles, dict) or len(profiles) != 1 or not isinstance(repos, list):
+    repos = runtime['repositories']
+    if not isinstance(repos, list):
         raise DispatchError('invalid named manifest')
-    profile, settings = next(iter(profiles.items()))
-    if not isinstance(profile, str) or not profile or not isinstance(settings, dict):
-        raise DispatchError('invalid destination')
+    validate_destinations(runtime, 'forgejo', allow_empty_legacy=True)
+    profile = select_destination(runtime, selected_destination)
+    settings = runtime['destinations'][profile]
     if 'type' in settings:
-        validate_runtime(settings, 'forgejo', f'http://127.0.0.1:{port}', owner, 'forgejo-home')
-    elif settings not in ({}, {'account_type': 'personal'}, {'account_type': 'organization'}):
-        raise DispatchError('invalid destination')
-    parsed = parse_manifest(document)
+        validate_runtime(
+            settings,
+            'forgejo',
+            f'http://127.0.0.1:{port}',
+            owner,
+            authentications=runtime.get('authentications'),
+            has_authentications=('authentications' in runtime),
+        )
+    parsed = parse_manifest(document, selected_destination=profile)
     return profile, runtime, parsed if repos else []
 
 
@@ -153,7 +160,7 @@ def _pin_additions(repos, profile, selected, source_lookup, prepare_destination)
     selected_ids = {id(repo) for repo, _ in selected}
     sources, destinations = set(), set()
     for repo in repos:
-        if id(repo) in selected_ids:
+        if id(repo) in selected_ids or profile not in repo['mirrors']:
             continue
         source, mirror = repo['source'], repo['mirrors'][profile]
         if 'id' in source:
@@ -207,7 +214,7 @@ def _pin_additions(repos, profile, selected, source_lookup, prepare_destination)
             raise DispatchError('destination repository ID changed')
 
 
-def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_destination=None):
+def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_destination=None, selected_destination=None):
     """Return ``(publication_document_or_None, runtime_document, selected_urls_or_None)``.
 
     ``document`` is the strictly decoded authoritative JSON; ``inputs`` maps the six
@@ -226,20 +233,27 @@ def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_
     owns publication (including a compare-and-swap on the original bytes) and
     reconciliation if a callback fails after creating a destination.
     """
-    parts, add, remove, destination, visibility, releases = _options(inputs)
+    from repo_mirror.authentications import resolve_selected_destination
+    parts, add, remove, destination, visibility, releases, input_destination = _options(inputs)
+    selected_destination = resolve_selected_destination(selected_destination, input_destination)
     config = copy.deepcopy(document)
     if isinstance(config, list) and not parts:
         parse_manifest(config)
         return None, config, None
     if not isinstance(config, dict):
         raise DispatchError('manual selection requires a named Forgejo manifest')
-    profile, _, entries = _validated(config, owner, port)
+    profile, _, entries = _validated(config, owner, port, selected_destination=selected_destination)
     if not parts:
         return None, config, None
     repos = config['repositories']
     groups = {(_origin(group['base_url']), group['owner'].lower()) for group in config.get('groups', ())}
-    configured, historical, gitlab_origins = {}, set(), {origin for origin, _ in groups}
-    for repo, entry in zip(repos, entries):
+    configured, other_repos, historical, gitlab_origins = {}, {}, set(), {origin for origin, _ in groups}
+    repos_for_profile = [repo for repo in repos if profile in repo['mirrors']]
+    for repo in repos:
+        if profile not in repo['mirrors']:
+            route = _route(repo['source']['url'], repo['source'].get('type'))
+            other_repos[_url_key(route)] = repo
+    for repo, entry in zip(repos_for_profile, entries):
         source = repo['source']
         route = _route(source['url'], source.get('type'))
         if route[0] == 'gitlab':
@@ -279,11 +293,16 @@ def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_
             _route(normalized, kind)
             if remove:
                 raise DispatchError('cannot remove an unconfigured repository')
-            source = {'url': normalized}
-            if kind == 'gitlab' and origin[0] != 'gitlab.com':
-                source['type'] = kind
-            repo = {'source': source, 'mirrors': {profile: {}}}
-            repos.append(repo)
+            existing_other = other_repos.get(key)
+            if existing_other is not None:
+                repo = existing_other
+                repo['mirrors'][profile] = {}
+            else:
+                source = {'url': normalized}
+                if kind == 'gitlab' and origin[0] != 'gitlab.com':
+                    source['type'] = kind
+                repo = {'source': source, 'mirrors': {profile: {}}}
+                repos.append(repo)
             effective_name = name
         else:
             repo, entry, route = saved
@@ -308,13 +327,20 @@ def plan_dispatch(document, inputs, *, owner, port, source_lookup=None, prepare_
         selected.append((repo, kind))
 
     if remove:
-        config['repositories'] = [repo for repo in repos if id(repo) not in removed]
-    _, runtime, _ = _validated(config, owner, port)
+        kept = []
+        for repo in repos:
+            if id(repo) in removed:
+                repo['mirrors'].pop(profile, None)
+                if not repo['mirrors']:
+                    continue
+            kept.append(repo)
+        config['repositories'] = kept
+    _, runtime, _ = _validated(config, owner, port, selected_destination=profile)
     if add:
         _pin_additions(repos, profile, selected, source_lookup, prepare_destination)
     elif not remove:
         _pin_runtime_gitlab(repos, profile, selected, source_lookup)
     if not remove:
-        _validated(config, owner, port)
+        _validated(config, owner, port, selected_destination=profile)
     publish = config if (add or remove) and config != document else None
     return publish, runtime, [repo['source']['url'] for repo, _ in selected]

@@ -24,7 +24,7 @@ def entry(marker):
     return {
         'source': {'origin': 'https://github.com', 'id': 1461542642,
                    'owner': 'mirror-owner', 'name': 'mirror-mirror-owner-test-repo'},
-        'destination': {'profile': 'forgejo-home', 'owner': 'forgejo-owner',
+        'destination': {'profile': 'forgejo-local', 'owner': 'forgejo-owner',
                         'name': 'mirror-mirror-owner-test-repo', 'id': 26},
         'recovery': {'source_origin': 'https://github.com', 'source_owner': 'mirror-owner',
                      'source_name': 'mirror-fixture-owner-test-repo',

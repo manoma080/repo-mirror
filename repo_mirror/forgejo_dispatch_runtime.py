@@ -1,5 +1,6 @@
 """Bind the manual Forgejo planner to the authoritative GitHub config."""
 import json
+import os
 from urllib.parse import quote
 
 from repo_mirror.config_json import unique_pairs
@@ -90,11 +91,32 @@ def prepare(args, secret, manifest_bytes, inputs):
 
     def prepare_destination(source, mirror, *, create):
         tx = authority()
-        destination = ForgejoDestination(tx.destination.api, args.owner, organization=args.organization)
+        api = tx.destination.api
+        if isinstance(manifest, dict):
+            from repo_mirror.authentications import resolve_destination_credentials, select_destination
+            dest_name = select_destination(manifest, selected_dest)
+            dest_creds = resolve_destination_credentials(manifest, dest_name)
+            if dest_creds is not None:
+                from repo_mirror.forgejo_git import LocalForgejoAPI
+                api = LocalForgejoAPI(f'http://127.0.0.1:{args.port}', args.token_file)
+                api.token = lambda _t=dest_creds['token']: _t
+        destination = ForgejoDestination(api, args.owner, organization=args.organization)
         return prepare_target(destination, source, mirror, parse_source, create=create)
 
+    from repo_mirror.authentications import resolve_selected_destination
+    manual_destination = None
+    if isinstance(inputs, dict) and 'destination' in inputs and inputs['destination'] is not None:
+        if not isinstance(inputs['destination'], str):
+            raise ValueError('invalid manual dispatch')
+        manual_destination = inputs['destination'] or None
+    selected_dest = resolve_selected_destination(
+        getattr(args, 'destination', None),
+        os.environ.get('MIRROR_DESTINATION'),
+        manual_destination,
+    )
     candidate, runtime, selected = plan_dispatch(manifest, inputs, owner=args.owner, port=args.port,
-                                                source_lookup=source_lookup, prepare_destination=prepare_destination)
+                                                source_lookup=source_lookup, prepare_destination=prepare_destination,
+                                                selected_destination=selected_dest)
     if candidate is None or candidate == manifest:
         if transaction is not None and transaction.cas.read() != manifest_bytes:
             raise ValueError('configuration changed')

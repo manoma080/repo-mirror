@@ -404,13 +404,13 @@ def classify_source_url(url, config=None, *, gitlab_api=None, probe_live=True):
     )
 
 
-def _add_to_config_named(config, classified, destination="", visibility=None, ignore_releases=None, *, protect_pins=True):
+def _add_to_config_named(config, classified, destination="", visibility=None, ignore_releases=None, *, protect_pins=True, destination_profile=None):
     from repo_mirror.config_named import normalize_config
     import copy
 
-    normalize_config(config)
+    normalized = normalize_config(config, selected_destination=destination_profile)
     candidate = copy.deepcopy(config)
-    profile = next(iter(candidate['destinations']))
+    profile = normalized['selected_destination']
     if visibility not in (None, 'private', 'public'):
         raise ValueError('invalid visibility')
     if ignore_releases not in (None, True, False) or (ignore_releases is not None and not isinstance(ignore_releases, bool)):
@@ -457,7 +457,7 @@ def _add_to_config_named(config, classified, destination="", visibility=None, ig
             if item.source_type == 'gitlab' and item.base_url != 'https://gitlab.com':
                 entry['source']['type'] = 'gitlab'
             candidate['repositories'].append(entry)
-        mirror = entry['mirrors'][profile]
+        mirror = entry['mirrors'].setdefault(profile, {})
         if destination:
             _, _, saved_owner, saved_name = parse_repo_url(entry['source']['url'], source_type=entry['source'].get('type'))
             current_name = mirror.get('name', 'mirror-' + saved_owner + '-' + saved_name)
@@ -470,7 +470,7 @@ def _add_to_config_named(config, classified, destination="", visibility=None, ig
             mirror['ignore_releases'] = True
         elif ignore_releases is False:
             mirror.pop('ignore_releases', None)
-    normalize_config(candidate)
+    normalize_config(candidate, selected_destination=destination_profile)
     changed = candidate != config
     if changed:
         config.clear()
@@ -478,16 +478,16 @@ def _add_to_config_named(config, classified, destination="", visibility=None, ig
     return changed
 
 
-def add_to_config(config, source_urls, destination="", visibility=None, *, protect_pins=True, ignore_releases=None, gitlab_api=None):
+def add_to_config(config, source_urls, destination="", visibility=None, *, protect_pins=True, ignore_releases=None, gitlab_api=None, destination_profile=None):
     """Add URLs and optional per-repository or rule-level destination settings."""
     from repo_mirror.config_named import normalize_config
 
-    normalize_config(config)
+    normalize_config(config, selected_destination=destination_profile)
     classified = [classify_source_url(part.strip(), config, gitlab_api=gitlab_api) for part in source_urls.split(',')]
-    return _add_to_config_named(config, classified, destination, visibility, ignore_releases, protect_pins=protect_pins)
+    return _add_to_config_named(config, classified, destination, visibility, ignore_releases, protect_pins=protect_pins, destination_profile=destination_profile)
 
 
-def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst, *, owner, account_type, destination='', visibility=None, ignore_releases=None, gitlab_api=None):
+def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst, *, owner, account_type, destination='', visibility=None, ignore_releases=None, gitlab_api=None, destination_profile=None):
     """Stage additions, verify identities and create missing mirrors before committing config.
 
     Failed operations can leave initializing repositories remotely. Existing
@@ -503,15 +503,15 @@ def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst
                                      source_api_base, source_marker, validate_source)
 
     candidate = copy.deepcopy(config)
-    normalize_config(candidate)
+    normalize_config(candidate, selected_destination=destination_profile)
     probe_client = gitlab_api if gitlab_api is not None else (
         None if (isinstance(API, type) and isinstance(forgejo_source, API)) else forgejo_source
     )
     classified = [classify_source_url(part.strip(), candidate, gitlab_api=probe_client) for part in source_urls.split(',')]
-    _add_to_config_named(candidate, classified, destination, visibility, ignore_releases)
+    _add_to_config_named(candidate, classified, destination, visibility, ignore_releases, destination_profile=destination_profile)
     repo_items = [item for item in classified if item.kind == 'repository']
     requested = [(item.source_type, item.base_url.lower(), item.owner.lower(), item.name.lower()) for item in repo_items]
-    normalized = normalize_config(candidate)
+    normalized = normalize_config(candidate, selected_destination=destination_profile)
     profile = normalized.get('destination_profile')
     if profile and (profile['url'] != 'https://github.com' or profile['owner'].lower() != owner.lower()):
         raise ValueError('destination profile runtime mismatch')
@@ -645,7 +645,7 @@ def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst
             raise ValueError('source repository id changed')
         entry = next(e for e in candidate['repositories'] if tuple(x.lower() for x in parse_repo_url(e['source']['url'], source_type=e['source'].get('type'))) == (source['type'], source['base_url'].lower(), source['owner'].lower(), name.lower()))
         entry['source']['id'] = sid
-        entry['mirrors'][next(iter(candidate['destinations']))]['id'] = did
+        entry['mirrors'][normalized['selected_destination']]['id'] = did
     # Re-read every destination after the batch, including pre-existing pins.
     for target, marker, expected in verified_destinations:
         current = get_existing(dst, target)
@@ -657,7 +657,7 @@ def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst
         if not isinstance(current, dict) or type(current.get('id')) is not int or current['id'] != sid:
             raise ValueError('source repository id changed')
         validate_source_clone_url(source, name, current)
-    normalize_config(candidate)
+    normalize_config(candidate, selected_destination=destination_profile)
     changed = candidate != config
     if changed:
         config.clear()
@@ -665,14 +665,14 @@ def add_to_config_pinned(config, source_urls, github_source, forgejo_source, dst
     return changed
 
 
-def remove_from_config(config, source_urls):
+def remove_from_config(config, source_urls, *, destination_profile=None):
     """Remove repository entries or discovery rules from config without deleting mirrors."""
     import copy
     from repo_mirror.config_named import normalize_config
 
-    normalize_config(config)
+    normalized = normalize_config(config, selected_destination=destination_profile)
     candidate = copy.deepcopy(config)
-    profile = next(iter(candidate['destinations']))
+    profile = normalized['selected_destination']
     classified = [
         classify_source_url(part.strip(), candidate, probe_live=False)
         for part in source_urls.split(',')
@@ -704,6 +704,9 @@ def remove_from_config(config, source_urls):
                         owner_rule['overrides'].pop(ov_key, None)
                     if not owner_rule['overrides']:
                         owner_rule.pop('overrides', None)
+            entry['mirrors'].pop(profile, None)
+            if entry['mirrors']:
+                kept_repos.append(entry)
             continue
         kept_repos.append(entry)
     candidate['repositories'] = kept_repos
@@ -714,8 +717,8 @@ def remove_from_config(config, source_urls):
             discovered_by = entry.get('discovered_by')
             if isinstance(discovered_by, str) and discovered_by.lower() in rule_urls_to_remove:
                 rule_info = rule_by_url.get(discovered_by.lower())
-                mirror = entry['mirrors'][profile]
-                if 'name' not in mirror and rule_info is not None:
+                mirror = entry['mirrors'].get(profile)
+                if mirror is not None and 'name' not in mirror and rule_info is not None:
                     owner_rule, r_kind, _ = rule_info
                     _, _, c_owner, c_name = parse_repo_url(entry['source']['url'], source_type=entry['source'].get('type'))
                     ov = next(
@@ -737,7 +740,7 @@ def remove_from_config(config, source_urls):
         if 'auto_discoveries' in candidate:
             candidate['auto_discoveries'] = kept_rules
 
-    normalize_config(candidate)
+    normalize_config(candidate, selected_destination=destination_profile)
     changed = candidate != config
     if changed:
         config.clear()
@@ -781,6 +784,7 @@ def main(argv=None):
     parser.add_argument("--remove", action="store_true")
     parser.add_argument("--auto-pin", action="store_true")
     parser.add_argument("--destination", default="")
+    parser.add_argument("--destination-profile", default=None)
     parser.add_argument("--visibility", choices=("private", "public", "unchanged"), default="unchanged")
     parser.add_argument("--ignore-releases", choices=("keep", "true", "false"), default="keep",
                         help="persist ignore_releases for the saved repositories; keep leaves each entry unchanged")
@@ -791,14 +795,16 @@ def main(argv=None):
                         or args.ignore_releases != "keep"):
         raise ValueError("remove cannot be combined with destination settings")
     ignore_releases = None if args.ignore_releases == "keep" else args.ignore_releases == "true"
+    destination_profile = args.destination_profile or os.environ.get("MIRROR_DESTINATION") or None
     with open(args.config, encoding="utf-8") as f:
         from repo_mirror.config_json import unique_pairs
         config = json.load(f, object_pairs_hook=unique_pairs)
     if args.auto_pin and not args.remove:
+        from repo_mirror.authentications import resolve_destination_credentials
         from repo_mirror.github_api import API, SourceAPI, AppTokenProvider
         from repo_mirror.config_named import normalize_config
         from repo_mirror.destination_profile import validate_runtime
-        runtime = normalize_config(config)
+        runtime = normalize_config(config, selected_destination=destination_profile)
         owner = os.environ.get('DESTINATION_OWNER', '')
         account_type = runtime.get('account_type')
         configured_type = os.environ.get('DESTINATION_ACCOUNT_TYPE')
@@ -808,28 +814,44 @@ def main(argv=None):
         if account_type not in ('personal', 'organization'):
             raise ValueError('account_type must be personal or organization')
         if runtime.get('destination_profile'):
-            validate_runtime(runtime['destination_profile'], 'github', 'https://github.com', owner, 'mirrorbot')
+            validate_runtime(
+                runtime['destination_profile'],
+                'github',
+                'https://github.com',
+                owner,
+                authentications=config.get('authentications'),
+                has_authentications=('authentications' in config),
+            )
         app_id = os.environ.get('MIRROR_APP_ID', '')
-        private_key = os.environ.pop('MIRROR_APP_PRIVATE_KEY', None)
+        private_key = os.environ.get('MIRROR_APP_PRIVATE_KEY')
         if not app_id or not private_key:
-            raise ValueError('mirrorbot app credentials required')
-        token = AppTokenProvider(app_id, private_key, owner, account_type)
-        changed = add_to_config_pinned(config, args.urls, SourceAPI(token), API(), API(token),
+            raise ValueError('source GitHub App credentials required')
+        src_token = AppTokenProvider(app_id, private_key, owner, account_type)
+        dest_creds = resolve_destination_credentials(config, runtime['selected_destination'])
+        os.environ.pop('MIRROR_APP_PRIVATE_KEY', None)
+        dest_token = (
+            AppTokenProvider(dest_creds['app_id'], dest_creds['private_key'], owner, account_type)
+            if dest_creds is not None
+            else src_token
+        )
+        changed = add_to_config_pinned(config, args.urls, SourceAPI(src_token), API(), API(dest_token),
                                        owner=owner,
                                        account_type=account_type,
                                        destination=args.destination,
                                        visibility=None if args.visibility == 'unchanged' else args.visibility,
-                                       ignore_releases=ignore_releases)
+                                       ignore_releases=ignore_releases,
+                                       destination_profile=destination_profile)
     else:
-        changed = (remove_from_config(config, args.urls) if args.remove else
+        changed = (remove_from_config(config, args.urls, destination_profile=destination_profile) if args.remove else
                    add_to_config(config, args.urls, args.destination,
                                  None if args.visibility == "unchanged" else args.visibility,
-                                 ignore_releases=ignore_releases))
+                                 ignore_releases=ignore_releases,
+                                 destination_profile=destination_profile))
     if not args.remove and not args.auto_pin:
         from repo_mirror.config_named import normalize_config
         from repo_mirror.sources import destination_name, validate_source
         seen = set()
-        for source in normalize_config(config)["repositories"]:
+        for source in normalize_config(config, selected_destination=destination_profile)["repositories"]:
             validate_source(source)
             target = destination_name(source, source["name"]).lower()
             if target in seen:

@@ -33,7 +33,17 @@ class Destination:
         return self.repo.copy()
 
 def config():
-    return {'destinations': {'d': {'type': 'github', 'url': 'https://github.com', 'owner': 'bot', 'auth': 'mirrorbot'}}, 'repositories': []}
+    return {
+        'authentications': {
+            'mirrorbot': {
+                'type': 'github-app',
+                'app_id': {'from_env': 'MIRROR_APP_ID'},
+                'private_key': {'from_env': 'MIRROR_APP_PRIVATE_KEY'},
+            }
+        },
+        'destinations': {'d': {'type': 'github', 'url': 'https://github.com', 'owner': 'bot', 'auth': 'mirrorbot'}},
+        'repositories': [],
+    }
 
 def test_add_creates_and_pins_destination():
     cfg = config()
@@ -55,7 +65,8 @@ def test_cli_autopin_uses_destination_token_and_writes_pins():
              patch.object(github_api, 'SourceAPI', side_effect=lambda token: Source()) as source, \
              patch.object(github_api, 'API', side_effect=lambda token=None: dst if token is app else Source()) as api:
             adhoc.main(['--config', str(path), '--urls', URL, '--auto-pin'])
-        provider.assert_called_once_with('123', 'key', 'bot', 'personal')
+        from unittest.mock import call
+        assert provider.call_args_list == [call('123', 'key', 'bot', 'personal'), call('123', 'key', 'bot', 'personal')]
         source.assert_called_once_with(app)
         assert api.call_args_list[-1].args == (app,)
         assert json.loads(path.read_text())['repositories'][0]['source']['id'] == 11
