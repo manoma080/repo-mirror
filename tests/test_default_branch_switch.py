@@ -14,10 +14,13 @@ _SWITCH_READ = 2
 class _Src:
     """Minimal source: metadata lookup plus an empty release list."""
 
+    def __init__(self, *, default_branch="trunk"):
+        self.default_branch = default_branch
+
     def request(self, method, url, data=None):
         return {
             "id": 11,
-            "default_branch": "trunk",
+            "default_branch": self.default_branch,
             "clone_url": "https://github.com/alice/demo.git",
         }
 
@@ -37,20 +40,37 @@ class _Dst:
     ``settled`` is the value reported once neither lag applies.
     """
 
-    def __init__(self, *, baseline="main", post_push=None, post_patch="trunk", absent_at=None, absent_reads=0, stale_reads=0):
+    def __init__(
+        self,
+        *,
+        baseline="main",
+        post_push=None,
+        post_patch="trunk",
+        absent_at=None,
+        absent_reads=0,
+        stale_reads=0,
+        placeholder=None,
+        placeholder_reads=0,
+        switch_read=_SWITCH_READ,
+    ):
         self.baseline = baseline
         self.post_push = baseline if post_push is None else post_push
         self.post_patch = post_patch
         self.absent_at = absent_at
         self.absent_reads = absent_reads
         self.stale_reads = stale_reads
+        self.placeholder = placeholder
+        self.placeholder_reads = placeholder_reads
+        self.switch_read = switch_read
         self.reads = 0
+        self.pre_patch_reads = 0
         self.post_patch_reads = 0
         self.patches = 0
+        self.patch_payloads = []
 
     def _default(self):
         self.reads += 1
-        if self.reads < _SWITCH_READ:
+        if self.reads < self.switch_read:
             return self.baseline
         if self.absent_at is not None and self.absent_at <= self.reads < self.absent_at + self.absent_reads:
             return None
@@ -59,6 +79,9 @@ class _Dst:
             if self.post_patch_reads <= self.stale_reads:
                 return self.baseline
             return self.post_patch
+        self.pre_patch_reads += 1
+        if self.pre_patch_reads <= self.placeholder_reads:
+            return self.placeholder
         # Before the patch the reported value is whatever the push left behind:
         # unchanged, selected by the first push, or altered by someone else.
         return self.post_push
@@ -66,6 +89,7 @@ class _Dst:
     def request(self, method, url, data=None):
         if method == "PATCH":
             self.patches += 1
+            self.patch_payloads.append(data)
             return {}
         if method != "GET":
             return {}
@@ -85,11 +109,11 @@ class _Dst:
         raise AssertionError("no upload expected")
 
 
-def _run(dst, *, initial_refs=None, slept=None):
+def _run(dst, *, ref="refs/heads/trunk", initial_refs=None, slept=None, existing_repo=mirror._UNSET, src=None):
     """Drive mirror_repository with mirror_git replaced by a default-branch switch."""
 
     def fake_git(clone_url, dest_url, token, update_default, **kwargs):
-        kwargs["safety"]["switch_default"]("refs/heads/trunk", initial_refs=initial_refs)
+        kwargs["safety"]["switch_default"](ref, initial_refs=initial_refs)
 
     patches = [
         patch.object(mirror, "mirror_git", fake_git),
@@ -99,7 +123,15 @@ def _run(dst, *, initial_refs=None, slept=None):
     for p in patches:
         p.start()
     try:
-        return mirror.mirror_repository(_SOURCE, "demo", "dest", _Src(), dst, "token")
+        return mirror.mirror_repository(
+            _SOURCE,
+            "demo",
+            "dest",
+            src or _Src(),
+            dst,
+            "token",
+            existing_repo=existing_repo,
+        )
     finally:
         for p in patches:
             p.stop()
@@ -131,6 +163,70 @@ class DefaultBranchSwitchTests(unittest.TestCase):
         dst = _Dst(post_patch="other", stale_reads=10_000)
         with self.assertRaisesRegex(RuntimeError, "destination default branch change not verified"):
             _run(dst)
+
+    def test_placeholder_default_converges_after_first_push(self):
+        """A pre-created empty destination may briefly report the account placeholder."""
+        src = _Src(default_branch="master")
+        existing_repo = {
+            "id": 22,
+            "default_branch": None,
+            "description": mirror.source_marker(_SOURCE, "demo"),
+        }
+        dst = _Dst(
+            baseline=None,
+            placeholder="main",
+            placeholder_reads=1,
+            post_push="master",
+            post_patch="master",
+            switch_read=1,
+        )
+        slept = []
+        _run(
+            dst,
+            ref="refs/heads/master",
+            initial_refs={"refs/heads/master": "a" * 40},
+            slept=slept.append,
+            existing_repo=existing_repo,
+            src=src,
+        )
+        self.assertEqual(dst.patches, 0, "placeholder converged to pushed default; nothing to patch")
+        self.assertTrue(slept, "a placeholder default should be re-read with backoff")
+
+    def test_placeholder_default_that_never_converges_patches_once(self):
+        """If the placeholder stays stale on an empty destination, PATCH once to the pushed branch."""
+        src = _Src(default_branch="master")
+        existing_repo = {
+            "id": 22,
+            "default_branch": None,
+            "description": mirror.source_marker(_SOURCE, "demo"),
+        }
+        dst = _Dst(
+            baseline="main",
+            placeholder="main",
+            placeholder_reads=10_000,
+            post_push="main",
+            post_patch="master",
+            switch_read=1,
+        )
+        slept = []
+        _run(
+            dst,
+            ref="refs/heads/master",
+            initial_refs={"refs/heads/master": "a" * 40},
+            slept=slept.append,
+            existing_repo=existing_repo,
+            src=src,
+        )
+        self.assertEqual(dst.patches, 1)
+        self.assertEqual(dst.patch_payloads, [{"default_branch": "master"}])
+        self.assertTrue(slept)
+
+    def test_changed_default_on_existing_destination_still_refuses_to_switch(self):
+        """A non-empty destination whose default changed elsewhere must still fail."""
+        dst = _Dst(baseline="main", post_push="other", post_patch="trunk")
+        with self.assertRaisesRegex(RuntimeError, "destination default branch changed; refusing to switch"):
+            _run(dst, initial_refs=None)
+        self.assertEqual(dst.patches, 0)
 
 
 if __name__ == "__main__":
