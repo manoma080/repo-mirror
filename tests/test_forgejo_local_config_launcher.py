@@ -31,11 +31,11 @@ class LocalConfigLauncherTests(unittest.TestCase):
                 updater.local_manifest('forgejo-owner/control', 31, 3300, 'local-token')
 
     def test_valid_manifest_accepts_auto_discoveries_and_discovered_by(self):
-        base = {'destinations': {'forgejo-labadmin': {}}, 'repositories': []}
+        base = {'destinations': {'forgejo-local': {}}, 'repositories': []}
         self.assertTrue(updater.valid_manifest({**base, 'auto_discoveries': []}))
         self.assertTrue(updater.valid_manifest({**base, 'auto_discoveries': [{'url': 'https://github.com/Alice'}]}))
         full = {
-            'destinations': {'forgejo-labadmin': {'account_type': 'personal'}},
+            'destinations': {'forgejo-local': {'account_type': 'personal'}},
             'host_concurrency_limits': {'default': 2, 'github.com': 1},
             'auto_discoveries': [
                 {
@@ -56,12 +56,12 @@ class LocalConfigLauncherTests(unittest.TestCase):
             'repositories': [
                 {
                     'source': {'url': 'https://github.com/Alice/alpha', 'id': 11},
-                    'mirrors': {'forgejo-labadmin': {'name': 'pref-alpha', 'id': 21}},
+                    'mirrors': {'forgejo-local': {'name': 'pref-alpha', 'id': 21}},
                     'discovered_by': 'https://github.com/Alice',
                 },
                 {
                     'source': {'url': 'https://gitlab.com/org/sub/legacy', 'id': 12},
-                    'mirrors': {'forgejo-labadmin': {'name': 'gitlab-' + ('ab' * 12), 'id': 22}},
+                    'mirrors': {'forgejo-local': {'name': 'gitlab-' + ('ab' * 12), 'id': 22}},
                     'discovered_by': 'https://gitlab.com/org/sub',
                 },
             ],
@@ -70,7 +70,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
 
         # Coexistence with groups.
         with_groups = {
-            'destinations': {'forgejo-labadmin': {}},
+            'destinations': {'forgejo-local': {}},
             'groups': [{'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}],
             'auto_discoveries': [{'url': 'https://github.com/Alice'}],
             'repositories': [],
@@ -79,7 +79,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
 
     def test_valid_manifest_rejects_malformed_auto_discoveries_and_preserves_legacy_rejections(self):
         def named(auto_discoveries=None, repositories=None, extra=None):
-            doc = {'destinations': {'forgejo-labadmin': {}}, 'repositories': list(repositories or [])}
+            doc = {'destinations': {'forgejo-local': {}}, 'repositories': list(repositories or [])}
             if auto_discoveries is not None:
                 doc['auto_discoveries'] = auto_discoveries
             if extra:
@@ -116,7 +116,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
                 repositories=[
                     {
                         'source': {'url': 'https://github.com/Alice/alpha', 'id': 1},
-                        'mirrors': {'forgejo-labadmin': {'name': 'mirror-Alice-alpha', 'id': 2}},
+                        'mirrors': {'forgejo-local': {'name': 'mirror-Alice-alpha', 'id': 2}},
                         'discovered_by': 'https://github.com/Alice',
                     }
                 ],
@@ -126,7 +126,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
                 repositories=[
                     {
                         'source': {'url': 'https://github.com/Alice/alpha', 'id': 1},
-                        'mirrors': {'forgejo-labadmin': {'name': 'wrong-name', 'id': 2}},
+                        'mirrors': {'forgejo-local': {'name': 'wrong-name', 'id': 2}},
                         'discovered_by': 'https://github.com/Alice',
                     }
                 ],
@@ -136,7 +136,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
                 repositories=[
                     {
                         'source': {'url': 'https://github.com/Other/one', 'id': 1},
-                        'mirrors': {'forgejo-labadmin': {'name': 'same', 'id': 2}},
+                        'mirrors': {'forgejo-local': {'name': 'same', 'id': 2}},
                     }
                 ],
             ),
@@ -157,19 +157,19 @@ class LocalConfigLauncherTests(unittest.TestCase):
     def test_valid_manifest_groups_compatibility_and_reserved_names(self):
         gen_name = 'gitlab-' + ('ab' * 12)
         group_only = {
-            'destinations': {'forgejo-labadmin': {}},
+            'destinations': {'forgejo-local': {}},
             'repositories': [],
             'groups': [{'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}],
         }
         self.assertTrue(updater.valid_manifest(group_only))
 
         migrated_without_prefix = {
-            'destinations': {'forgejo-labadmin': {}},
+            'destinations': {'forgejo-local': {}},
             'auto_discoveries': [{'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7}],
             'repositories': [
                 {
                     'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                    'mirrors': {'forgejo-labadmin': {'name': gen_name, 'id': 9}},
+                    'mirrors': {'forgejo-local': {'name': gen_name, 'id': 9}},
                     'discovered_by': 'https://gitlab.com/team/sub',
                 }
             ],
@@ -179,21 +179,21 @@ class LocalConfigLauncherTests(unittest.TestCase):
         bad_variants = [
             # Duplicate group in groups + auto_discoveries (same id)
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'repositories': [],
                 'groups': [{'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}],
                 'auto_discoveries': [{'url': 'https://GitLab.com/other/group', 'type': 'gitlab', 'id': 7}],
             },
             # Duplicate group in groups + auto_discoveries (same owner)
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'repositories': [],
                 'groups': [{'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'}],
                 'auto_discoveries': [{'url': 'https://gitlab.com/Team/Sub', 'type': 'gitlab', 'id': 99}],
             },
             # Duplicate owner inside groups itself
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'repositories': [],
                 'groups': [
                     {'type': 'gitlab', 'base_url': 'https://gitlab.com', 'owner': 'team/sub', 'id': 7, 'repos': 'all'},
@@ -202,34 +202,34 @@ class LocalConfigLauncherTests(unittest.TestCase):
             },
             # destination_name_prefix rejected when existing gitlab-<24hex> child exists (with discovered_by)
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'auto_discoveries': [
                     {'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7, 'destination_name_prefix': 'custom'}
                 ],
                 'repositories': [
                     {
                         'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                        'mirrors': {'forgejo-labadmin': {'name': gen_name, 'id': 9}},
+                        'mirrors': {'forgejo-local': {'name': gen_name, 'id': 9}},
                         'discovered_by': 'https://gitlab.com/team/sub',
                     }
                 ],
             },
             # destination_name_prefix rejected when existing gitlab-<24hex> child exists (without discovered_by)
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'auto_discoveries': [
                     {'url': 'https://gitlab.com/team/sub', 'type': 'gitlab', 'id': 7, 'destination_name_prefix': 'custom'}
                 ],
                 'repositories': [
                     {
                         'source': {'type': 'gitlab', 'url': 'https://gitlab.com/team/sub/proj', 'id': 42},
-                        'mirrors': {'forgejo-labadmin': {'name': gen_name, 'id': 9}},
+                        'mirrors': {'forgejo-local': {'name': gen_name, 'id': 9}},
                     }
                 ],
             },
             # Prefix producing reserved gitlab-<24hex>
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'auto_discoveries': [
                     {'url': 'https://github.com/Alice', 'destination_name_prefix': gen_name}
                 ],
@@ -237,7 +237,7 @@ class LocalConfigLauncherTests(unittest.TestCase):
             },
             # Override default name producing reserved gitlab-<24hex>
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'auto_discoveries': [
                     {
                         'url': 'https://github.com/Alice',
@@ -249,12 +249,12 @@ class LocalConfigLauncherTests(unittest.TestCase):
             },
             # Malformed group variants
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'repositories': [],
                 'groups': [],
             },
             {
-                'destinations': {'forgejo-labadmin': {}},
+                'destinations': {'forgejo-local': {}},
                 'repositories': [],
                 'groups': [{'type': 'github', 'base_url': 'https://github.com', 'owner': 'Alice', 'id': 7, 'repos': 'all'}],
             },

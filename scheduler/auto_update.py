@@ -434,6 +434,7 @@ def valid_manifest(sources, *, selected_destination=None):
             selected_profile = next(iter(profiles))
         converted_by_dest = {dest_name: [] for dest_name in profiles}
         rules_with_generated = set()
+        seen_sources = set()
         for repo in repos:
             if not isinstance(repo, dict) or not {'source', 'mirrors'} <= set(repo) or set(repo) - {'source', 'mirrors', 'discovered_by'}:
                 return False
@@ -446,6 +447,10 @@ def valid_manifest(sources, *, selected_destination=None):
             if parsed_repo is None:
                 return False
             kind, base, owner, name = parsed_repo
+            identity = (base.lower(), owner.lower(), name.lower())
+            if identity in seen_sources:
+                return False
+            seen_sources.add(identity)
             if 'discovered_by' in repo:
                 discovered_by = repo['discovered_by']
                 if not isinstance(discovered_by, str) or discovered_by not in rules_by_url:

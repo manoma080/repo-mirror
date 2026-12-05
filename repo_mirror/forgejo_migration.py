@@ -183,7 +183,7 @@ class _ForgejoPolicy:
 
     def _document(self, configuration, entry):
         data = configuration.read()[0]
-        entries = _entries(data)
+        entries = _entries(data, selected_destination=self.selected_destination)
         return data, entries[self._locate(entries, entry)]
 
     def verify_config(self, configuration, entry):

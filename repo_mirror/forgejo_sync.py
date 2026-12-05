@@ -174,6 +174,7 @@ def _normalize_named_by_destination(sources, *, selected_destination=None):
         raise ValueError('invalid named manifest')
     destination = select_destination(sources, selected_destination)
     by_dest = {dest_name: [] for dest_name in destinations}
+    seen_sources = set()
     seen_destinations = {dest_name: {} for dest_name in destinations}
     for repo in repositories:
         if (
@@ -191,6 +192,9 @@ def _normalize_named_by_destination(sources, *, selected_destination=None):
             raise ValueError('mirror destination is not declared')
         kind, base, owner, name = parse_repo_url(source['url'], source_type=source.get('type'), allow_forgejo_port=True)
         identity = (base.lower(), owner.lower(), name.lower())
+        if identity in seen_sources:
+            raise ValueError('duplicate source repository')
+        seen_sources.add(identity)
         if 'discovered_by' in repo:
             discovered_by = repo['discovered_by']
             if not isinstance(discovered_by, str) or discovered_by not in rules_by_url:

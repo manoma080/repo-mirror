@@ -129,10 +129,10 @@ class ConfigPassthroughTests(unittest.TestCase):
         manifest = {
             "authentications": {"token": {"type": "forgejo-token", "token": {"from_env": "FORGEJO_TOKEN"}}},
             "host_concurrency_limits": {"github.com": 3},
-            "destinations": {"forgejo-labadmin": {"type": "forgejo", "url": "http://127.0.0.1:3000",
+            "destinations": {"forgejo-local": {"type": "forgejo", "url": "http://127.0.0.1:3000",
                                               "owner": "forgejo-owner", "auth": "token"}},
             "repositories": [{"source": {"url": "https://github.com/alice/demo"},
-                              "mirrors": {"forgejo-labadmin": {"name": "mirror-demo"}}}],
+                              "mirrors": {"forgejo-local": {"name": "mirror-demo"}}}],
         }
         entries = parse_forgejo_manifest(manifest)
         self.assertEqual(entries[0]["destination_name"], "mirror-demo")

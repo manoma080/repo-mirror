@@ -43,7 +43,7 @@ def _dest_repo_fj(dest_name, dest_id, marker, default_branch="main"):
 
 
 def _make_config(runner, repos, auto_discoveries=None, groups=None):
-    profile = "main" if runner == "github" else "forgejo-labadmin"
+    profile = "main" if runner == "github" else "forgejo-local"
     dest_cfg = {"account_type": "personal"} if runner == "github" else {}
     doc = {
         "graphql": False,
@@ -249,7 +249,7 @@ class RecreateParityTests(unittest.TestCase):
         fail_on_mirror=False,
     ):
         gh_doc = _make_config("github", repos_builder("main"), auto_discoveries=auto_discoveries)
-        fj_doc = _make_config("forgejo", repos_builder("forgejo-labadmin"), auto_discoveries=auto_discoveries)
+        fj_doc = _make_config("forgejo", repos_builder("forgejo-local"), auto_discoveries=auto_discoveries)
 
         gh_src = FakeSourceAPI(routes=src_routes, pages_routes=src_pages)
         fj_src = FakeSourceAPI(routes=src_routes, pages_routes=src_pages)
@@ -640,8 +640,8 @@ class ForgejoRecreateRegressionTests(unittest.TestCase):
         fj_doc = _make_config(
             "forgejo",
             [
-                {"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-labadmin": {}}},
-                {"source": {"url": "https://github.com/alice/healthy", "id": 201}, "mirrors": {"forgejo-labadmin": {"id": 501}}},
+                {"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-local": {}}},
+                {"source": {"url": "https://github.com/alice/healthy", "id": 201}, "mirrors": {"forgejo-local": {"id": 501}}},
             ],
             auto_discoveries=[{"url": "https://github.com/alice", "destination_name_prefix": "mirror-alice", "id": 10}],
         )
@@ -681,10 +681,10 @@ class ForgejoRecreateRegressionTests(unittest.TestCase):
             doc = _make_config(
                 "forgejo",
                 [
-                    {"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-labadmin": {"id": 500}}},
+                    {"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-local": {"id": 500}}},
                     {
                         "source": {"url": "https://gitlab.com/team/retained", "type": "gitlab", "id": 999},
-                        "mirrors": {"forgejo-labadmin": {"name": "gitlab-0123456789abcdef01234567", "id": 600}},
+                        "mirrors": {"forgejo-local": {"name": "gitlab-0123456789abcdef01234567", "id": 600}},
                     },
                 ],
             )
@@ -733,7 +733,7 @@ class ForgejoRecreateRegressionTests(unittest.TestCase):
         )
         fj_doc = _make_config(
             "forgejo",
-            [{"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-labadmin": {}}}],
+            [{"source": {"url": "https://github.com/alice/demo", "id": 100}, "mirrors": {"forgejo-local": {}}}],
             auto_discoveries=[{"url": "https://github.com/alice", "destination_name_prefix": "mirror-alice", "id": 10}],
         )
         fj_dst = FakeForgejoAPI(

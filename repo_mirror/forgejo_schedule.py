@@ -231,11 +231,24 @@ def _build_auto_discovery_source_client(args):
     return source_client
 
 
-def _bind_migration_destination(transaction, selected_destination):
+def _bind_migration_destination(transaction, selected_destination, manifest=None):
     if transaction is not None:
         transaction.selected_destination = selected_destination
         if hasattr(transaction, 'policy'):
             transaction.policy.selected_destination = selected_destination
+        if isinstance(manifest, dict):
+            from repo_mirror.authentications import resolve_destination_credentials, select_destination
+            dest_name = select_destination(manifest, selected_destination)
+            dest_creds = resolve_destination_credentials(manifest, dest_name)
+            if dest_creds is not None:
+                if dest_creds.get('type') != 'forgejo-token' or not dest_creds.get('token'):
+                    raise ValueError('invalid authentication configuration')
+                dest_api = getattr(getattr(transaction, 'destination', None), 'api', None)
+                if dest_api is None:
+                    raise ValueError('destination authentication could not be resolved')
+                dest_api.token = lambda _t=dest_creds['token']: _t
+        elif selected_destination is not None:
+            raise ValueError('destination authentication could not be resolved')
     return transaction
 
 
@@ -415,6 +428,7 @@ def main(argv=None):
                         transaction = _bind_migration_destination(
                             forgejo_migration.build_migration(args, secret),
                             selected_destination,
+                            sources,
                         )
                         if transaction.cas.read() != manifest_bytes:
                             raise ValueError('configuration changed since fetch')
@@ -474,6 +488,7 @@ def main(argv=None):
                         lambda: _bind_migration_destination(
                             forgejo_migration.build_migration(args, secret),
                             selected_destination,
+                            sources,
                         )
                     )
                 resumed: list = []
@@ -507,6 +522,7 @@ def main(argv=None):
                             transaction = _bind_migration_destination(
                                 forgejo_migration.build_migration(args, secret),
                                 selected_destination,
+                                sources,
                             )
                         if transaction is None:
                             return None
@@ -639,6 +655,7 @@ def main(argv=None):
                             transaction = _bind_migration_destination(
                                 forgejo_migration.build_migration(args, secret),
                                 selected_destination,
+                                sources,
                             )
                         if transaction is None:
                             raise ValueError('auto-discovery onboarding requires authoritative management configuration')

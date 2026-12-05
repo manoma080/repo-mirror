@@ -311,6 +311,8 @@ SAFE_ERROR_MESSAGES = frozenset(
         "authentication secret file is unreadable",
         "authentication secret file is empty",
         "authentication secret is invalid",
+        "destination authentication could not be resolved",
+        "duplicate source repository",
     }
 )
 

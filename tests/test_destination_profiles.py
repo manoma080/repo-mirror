@@ -10,11 +10,11 @@ from repo_mirror.forgejo_sync import normalize_named
 from scheduler.auto_update import valid_manifest
 
 GITHUB = {'type': 'github', 'url': 'https://github.com', 'owner': 'mirror-owner', 'auth': 'mirrorbot'}
-FORGEJO = {'type': 'forgejo', 'url': 'http://127.0.0.1:3000', 'owner': 'forgejo-owner', 'auth': 'forgejo-labadmin'}
+FORGEJO = {'type': 'forgejo', 'url': 'http://127.0.0.1:3000', 'owner': 'forgejo-owner', 'auth': 'forgejo-local'}
 
 
 GITHUB_AUTHS = {'mirrorbot': {'type': 'github-app', 'app_id': {'from_env': 'MIRROR_APP_ID'}, 'private_key': {'from_env': 'MIRROR_APP_PRIVATE_KEY'}}}
-FORGEJO_AUTHS = {'forgejo-labadmin': {'type': 'forgejo-token', 'token': {'from_env': 'FORGEJO_TOKEN'}}}
+FORGEJO_AUTHS = {'forgejo-local': {'type': 'forgejo-token', 'token': {'from_env': 'FORGEJO_TOKEN'}}}
 
 
 def manifest(profile, settings, auths=None):
@@ -62,6 +62,6 @@ class ProfileTests(unittest.TestCase):
                 spawn.assert_not_called()
 
     def test_forgejo_profile_parses_in_worker_and_launcher(self):
-        value = manifest('forgejo-labadmin', FORGEJO, FORGEJO_AUTHS)
+        value = manifest('forgejo-local', FORGEJO, FORGEJO_AUTHS)
         self.assertEqual(normalize_named(value)[0]['destination_id'], 456)
         self.assertTrue(valid_manifest(value))

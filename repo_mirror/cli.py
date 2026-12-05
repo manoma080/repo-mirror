@@ -67,15 +67,15 @@ def main(argv=None):
         help="warn about repositories with no commit or release activity for this many days; 0 disables",
     )
     args = parser.parse_args(argv)
-    inactive_days = parse_inactive_days(args.inactive_after_days)
-    max_workers = 16
-    if not os.environ.get("MIRROR_TIMESTAMP_SECRET"):
-        raise ReleaseRecoveryError("secret")
-    journal = FailureJournal(args.failures) if args.failures else None
-    token, owner = os.environ.get("GH_TOKEN"), os.environ.get("DESTINATION_OWNER")
-    app_id = os.environ.get("MIRROR_APP_ID")
-    private_key = os.environ.get("MIRROR_APP_PRIVATE_KEY")
     try:
+        inactive_days = parse_inactive_days(args.inactive_after_days)
+        max_workers = 16
+        if not os.environ.get("MIRROR_TIMESTAMP_SECRET"):
+            raise ReleaseRecoveryError("secret")
+        journal = FailureJournal(args.failures) if args.failures else None
+        token, owner = os.environ.get("GH_TOKEN"), os.environ.get("DESTINATION_OWNER")
+        app_id = os.environ.get("MIRROR_APP_ID")
+        private_key = os.environ.get("MIRROR_APP_PRIVATE_KEY")
         if (
             (not token and not (app_id and private_key))
             or not owner

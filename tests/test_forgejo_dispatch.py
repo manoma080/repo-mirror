@@ -12,10 +12,10 @@ B = 'https://code.example:8443/Owner/Beta'
 def config():
     return {
         'authentications': {
-            'forgejo-labadmin': {'type': 'forgejo-token', 'token': {'from_env': 'FORGEJO_TOKEN'}},
+            'forgejo-local': {'type': 'forgejo-token', 'token': {'from_env': 'FORGEJO_TOKEN'}},
         },
         'destinations': {'home': {'type': 'forgejo', 'url': 'http://127.0.0.1:3000',
-                                  'owner': 'local', 'auth': 'forgejo-labadmin'}},
+                                  'owner': 'local', 'auth': 'forgejo-local'}},
         'repositories': [
             {'source': {'url': A, 'id': 10},
              'mirrors': {'home': {'name': 'custom', 'id': 20, 'ignore_releases': True}}},

@@ -89,9 +89,9 @@ MARKER = 'repo-mirror-source: git.example/old/repo'
 
 
 def document(mirror, url=OLD, source_id=11):
-    return {'destinations': {'forgejo-labadmin': {}},
+    return {'destinations': {'forgejo-local': {}},
             'repositories': [{'source': {'url': url, 'id': source_id},
-                              'mirrors': {'forgejo-labadmin': dict(mirror)}}]}
+                              'mirrors': {'forgejo-local': dict(mirror)}}]}
 
 
 def text(value):
